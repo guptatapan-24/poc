@@ -1,0 +1,255 @@
+"""`AgentSpec`: the one place an agent is declared. Only `name` and `prompt` are required."""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from .cron import Cron
+from .errors import ConfigError
+
+_DURATION = re.compile(r"^(\d+(?:\.\d+)?)(s|m|h|d)$")
+_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def parse_duration(text: str | float) -> float:
+    """'15m' -> 900.0. A bare number is seconds."""
+    if isinstance(text, (int, float)):
+        seconds = float(text)
+    else:
+        m = _DURATION.match(text.strip())
+        if not m:
+            raise ValueError(f"bad duration {text!r}: use a number with s, m, h or d, like '15m'")
+        seconds = float(m.group(1)) * _UNITS[m.group(2)]
+    if seconds <= 0:
+        raise ValueError("duration must be positive")
+    return seconds
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # a typo in agent.toml is an error, never a silently ignored limit
+
+
+class Limits(_Model):
+    max_steps: int | None = Field(200, gt=0, description="Model calls, sub-agents included.")
+    max_seconds: float | None = Field(3600, gt=0, description="Active seconds; idle time between turns is not counted.")
+    max_spend_usd: float | None = Field(None, gt=0, description="Fails closed when a model has no known price.")
+    end_date: datetime | None = Field(None, description="No model call after this moment. Naive values are UTC.")
+    per: Literal["run", "turn"] = Field("run", description="'turn' resets steps, seconds and spend every turn.")
+    stall_seconds: float = Field(300, gt=0, description="No progress for this long means restart from checkpoint.")
+    max_failures: int = Field(3, gt=0, description="Consecutive failed turns before the run pauses.")
+    model_retries: int = Field(4, ge=0, description="Retries of a transient model error.")
+    retry_backoff_seconds: float = Field(2, ge=0)
+    tool_output_chars: int = Field(40_000, ge=0, description="Longest tool output kept in context. 0 is no cap.")
+    trim_at_tokens: int = Field(120_000, ge=0, description="Stub old tool outputs above this estimate. 0 is off.")
+    max_turns: int | None = Field(None, gt=0, description="A continuous run stops after this many turns.")
+
+    @field_validator("end_date")
+    @classmethod
+    def _utc(cls, value: datetime | None) -> datetime | None:
+        return value.replace(tzinfo=timezone.utc) if value and value.tzinfo is None else value
+
+
+class Trigger(_Model):
+    """What starts turns. `cron` and `every` exclude each other; `webhook` may be combined with either."""
+
+    cron: str | None = None
+    every: str | float | None = None
+    webhook: bool = False
+    secret_env: str | None = Field(None, description="Env var with the HMAC secret for webhook calls.")
+    input: str = Field("Do your scheduled work now.", description="The turn's message when no person sent one.")
+    continuous: bool = Field(False, description="Manual runs keep taking turns until the goal is done or a limit.")
+    idle_backoff: str | float | None = Field(
+        None, description="Continuous runs wait this long between turns; doubled after a turn with nothing new.")
+    idle_backoff_max: str | float | None = Field(None, description="The longest wait of the idle back-off.")
+
+    @model_validator(mode="after")
+    def _check(self) -> Trigger:
+        if self.cron and self.every:
+            raise ValueError("use cron or every, not both")
+        if self.cron:
+            Cron.parse(self.cron)
+        if self.every is not None:
+            parse_duration(self.every)
+        if self.idle_backoff is not None:
+            parse_duration(self.idle_backoff)
+        if self.idle_backoff_max is not None:
+            if self.idle_backoff is None:
+                raise ValueError("idle_backoff_max needs idle_backoff")
+            if parse_duration(self.idle_backoff_max) < parse_duration(self.idle_backoff):
+                raise ValueError("idle_backoff_max must not be shorter than idle_backoff")
+        if self.webhook and not self.secret_env:
+            raise ValueError("webhook needs secret_env (unsigned webhooks are not supported)")
+        return self
+
+
+class McpServer(_Model):
+    name: str
+    transport: Literal["stdio", "streamable_http", "sse", "websocket"] | None = None
+    url: str | None = None
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict, description="stdio only. 'env:NAME' reads NAME from the env.")
+    headers: dict[str, str] = Field(default_factory=dict, description="HTTP only. 'env:NAME' reads NAME from the env.")
+    use_agent_token: bool = Field(False, description="Send the agent's client_credentials token as Bearer.")
+    permission: str | None = Field(None, description="The permission every tool of this server requires.")
+    required: bool = Field(False, description="A failed attach aborts the run instead of being reported only.")
+
+
+class Subagent(_Model):
+    name: str
+    description: str
+    prompt: str
+    model: str | None = Field(None, description="Tier or id. Defaults to the agent's model.")
+    tools: list[str] | None = Field(None, description="Tool names. Defaults to all of the agent's tools.")
+    skills: list[str] = Field(default_factory=list)
+
+
+class AuthSpec(_Model):
+    mode: Literal["none", "oidc", "token"] = "none"
+    issuer: str | None = Field(None, description="oidc: the issuer URL, exact match against `iss`.")
+    audience: str | None = Field(None, description="Required `aud` of incoming tokens.")
+    client_id: str | None = Field(None, description="oidc: this agent's client id, compared with `act.sub`.")
+    client_secret_env: str | None = Field(None, description="oidc: env var holding the client secret.")
+    scope: str | None = Field(None, description="oidc: scope requested with client_credentials.")
+    roles_claim: str = "roles"
+    permissions_claim: str = "permissions"
+    secret_env: str | None = Field(None, description="token: env var with the HS256 secret, 32 bytes or more.")
+    jwks_url: str | None = Field(None, description="token: JWKS URL of the host, instead of a shared secret.")
+    invoke_permission: str | None = Field(None, description="A caller must hold this to start or use runs.")
+
+    @model_validator(mode="after")
+    def _check(self) -> AuthSpec:
+        if self.mode == "oidc" and not (self.issuer and self.audience and self.client_id):
+            raise ValueError("oidc needs issuer, audience and client_id")
+        if self.mode == "token" and not (self.secret_env or self.jwks_url):
+            raise ValueError("token needs secret_env or jwks_url")
+        return self
+
+
+class HolderSpec(_Model):
+    """The person who deployed the agent and answers for it."""
+
+    id: str
+    roles: list[str] = Field(default_factory=list)
+    permissions: list[str] = Field(default_factory=list)
+    denied: list[str] = Field(default_factory=list)
+
+
+class PermissionMapSpec(_Model):
+    roles: dict[str, list[str]] = Field(default_factory=dict, description="Permission to the roles that grant it.")
+    tools: dict[str, str | list[str]] = Field(default_factory=dict, description="Tool name to required permission.")
+    allowances: dict[str, list[str]] = Field(default_factory=dict, description="Identity id to direct permissions.")
+
+
+class Price(_Model):
+    """USD per million tokens."""
+
+    input: float = Field(ge=0)
+    output: float = Field(ge=0)
+    cache_read: float | None = Field(None, ge=0)
+    cache_write: float | None = Field(None, ge=0)
+
+
+class TelemetrySpec(_Model):
+    capture: Literal["metadata", "preview", "full"] = Field(
+        "preview", description="'full' records prompts and needs the agent to hold telemetry:capture_full.")
+    jsonl: str | None = Field(None, description="Append every event to this file.")
+    otel: bool = True
+
+
+class AgentSpec(_Model):
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    prompt: str
+    description: str = ""
+    version: str = "0.1.0"
+    model: str = Field("mid", description="A tier (high, mid, low) or a model id like 'openai:some-model'.")
+    skills: list[str] = Field(default_factory=list, description="Directories that hold skill folders with SKILL.md.")
+    knowledge: list[str] = Field(default_factory=list, description="Directories mounted read-only at /knowledge/.")
+    memory: list[str] = Field(default_factory=list, description="AGENTS.md style files loaded into the prompt.")
+    mcp: list[McpServer | str] = Field(default_factory=list, description="A bare name reads ADK_MCP_<NAME>_URL.")
+    permissions: list[str] = Field(default_factory=list, description="What the agent may ever do.")
+    deny: list[str] = Field(default_factory=list, description="Never allowed for this agent; deny wins.")
+    approvals: list[str] = Field(default_factory=list, description="Permissions or tool names that need a person's yes.")
+    trigger: Trigger = Field(default_factory=Trigger)
+    limits: Limits = Field(default_factory=Limits)
+    subagents: list[Subagent] = Field(default_factory=list)
+    telemetry: TelemetrySpec = Field(default_factory=TelemetrySpec)
+    auth: AuthSpec = Field(default_factory=AuthSpec)
+    holder: HolderSpec | None = None
+    permission_map: PermissionMapSpec | None = None
+    pricing: dict[str, Price] = Field(default_factory=dict, description="Model name to price.")
+    checkpoint: str | None = Field(None, description="sqlite:///path or postgresql://... Default: SQLite in state dir.")
+
+    @field_validator("trigger", mode="before")
+    @classmethod
+    def _trigger_shorthand(cls, value: Any) -> Any:
+        return {} if value == "manual" else value
+
+    @classmethod
+    def build(cls, data: dict[str, Any], *, source: str = "agent") -> AgentSpec:
+        """Validate, turning pydantic's report into plain sentences."""
+        try:
+            return cls.model_validate(data)
+        except ValidationError as e:
+            raise ConfigError(_explain(e, source, None)) from e
+
+    @classmethod
+    def from_toml(cls, path: str | Path) -> AgentSpec:
+        path = Path(path)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as e:
+            raise ConfigError(f"{path}: cannot read this file ({e.strerror}). Run `adk new <name>` to create one.") from e
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
+            raise ConfigError(f"{path}: this is not valid TOML: {e}") from e
+        try:
+            return cls.model_validate(data)
+        except ValidationError as e:
+            raise ConfigError(_explain(e, str(path), text)) from e
+
+    @classmethod
+    def json_schema(cls) -> dict[str, Any]:
+        return cls.model_json_schema()
+
+
+def _line_of(text: str, loc: tuple[Any, ...]) -> int | None:
+    """The line of a field in the TOML text: the deepest key of `loc` that can be found, inside its section if any."""
+    lines = text.splitlines()
+    keys = [str(k) for k in loc if isinstance(k, str)]
+    for key in reversed(keys):
+        pattern = re.compile(rf"(^\s*\[*\s*(?:[\w.-]+\.)?{re.escape(key)}\s*(=|\]))|([{{,]\s*{re.escape(key)}\s*=)")
+        matches = [i for i, line in enumerate(lines, 1) if pattern.search(line)]
+        if matches:
+            parent = keys[0] if len(keys) > 1 else None
+            if parent and parent != key:
+                start = next((i for i, line in enumerate(lines, 1) if re.match(rf"\s*\[*\s*{re.escape(parent)}\b", line)), 0)
+                matches = [m for m in matches if m >= start] or matches
+            return matches[0]
+    return None
+
+
+def _sentence(err: dict[str, Any]) -> str:
+    kind, field = err["type"], ".".join(str(k) for k in err["loc"]) or "this file"
+    # a union (mcp entries) adds its branch names to the path; they mean nothing to the reader
+    field = re.sub(r"\.(McpServer|str)\b", "", field)
+    if kind == "missing":
+        return f"`{field}` is required but missing. Add it, for example: {field.rsplit('.', 1)[-1]} = \"...\""
+    if kind == "extra_forbidden":
+        return f"`{field}` is not a setting ADK knows. Check the spelling, or remove the line."
+    return f"`{field}`: {err['msg'].removeprefix('Value error, ')} (you wrote {err.get('input')!r})."
+
+
+def _explain(e: ValidationError, source: str, text: str | None) -> str:
+    out = [f"{source} needs fixing:"]
+    for err in e.errors():
+        line = _line_of(text, err["loc"]) if text and err["type"] != "missing" else None
+        out.append(f"  line {line}: {_sentence(err)}" if line else f"  {_sentence(err)}")
+    return "\n".join(out)
