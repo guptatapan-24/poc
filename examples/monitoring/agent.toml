@@ -1,0 +1,25 @@
+# A monitoring agent is simply a read-only agent on a schedule. Serve it: adk serve agent.toml
+name = "site-monitor"
+description = "Checks a website every 15 minutes and reports when something is wrong."
+prompt = """
+You watch https://status.example.com through the `web` tools. Each time, check the page once.
+If all is well, reply with one line. If not, say what is wrong.
+"""
+model = "low"
+permissions = ["web:read"]
+
+[trigger]
+every = "15m"
+input = "Check the site now."
+
+[limits]
+per = "turn"             # every check has its own budget
+max_steps = 10
+max_seconds = 120
+end_date = "2030-01-01T00:00:00"
+
+[[mcp]]
+name = "web"
+url = "http://localhost:9000/mcp"
+permission = "web:read"  # every tool of this server needs this
+required = false         # a failed attach is reported, and the check says so

@@ -1,0 +1,203 @@
+"""`Agent`: the one object a user touches. `Agent(name=..., prompt=...).run("...")` is all it takes."""
+
+from __future__ import annotations
+
+import asyncio
+import fnmatch
+import json
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+from .auth import Authenticator
+from .authz import BUILTIN_TOOLS, INTERNAL_TOOLS, Authorizer, Identity, PermissionMap, PolicyDecider, Principal, normalize
+from .compile import as_tool, tool_registry
+from .context import RunRecord, RunStore
+from .errors import ConfigError
+from .mcp import Attached, attach_one
+from .runner import Runner
+from .spec import AgentSpec
+from .telemetry import JsonlSink, OtelSink, Telemetry, TelemetrySink
+
+
+class Agent:
+    """Declare it with keywords, an `AgentSpec`, or `Agent.from_file("agent.toml")`.
+
+    Only `name` and `prompt` are required. In Python you may add `tools`, a `model` object, a `permission_map`, a
+    `decider` (a host answering permission checks), `sinks` and `on_pause` (called when a run needs a person).
+    """
+
+    def __init__(self, spec: AgentSpec | dict[str, Any] | None = None, *, tools: Iterable[Any] = (), model: Any = None,
+                 models: dict[str, Any] | None = None, permission_map: PermissionMap | None = None,
+                 decider: PolicyDecider | None = None, sinks: Iterable[TelemetrySink] = (),
+                 on_pause: Callable[[RunRecord, str], None] | None = None, state_dir: str | Path | None = None,
+                 base_dir: str | Path | None = None, http: Any = None, **fields: Any) -> None:
+        if isinstance(spec, AgentSpec):
+            if fields:
+                raise ConfigError(f"Pass either a spec or fields, not both: {', '.join(fields)}")
+            self.spec = spec
+        else:
+            self.spec = AgentSpec.build({**(spec or {}), **fields})
+        self.tools = [as_tool(t) for t in tools]
+        taken = sorted({t.name for t in self.tools} & (set(BUILTIN_TOOLS) | INTERNAL_TOOLS))
+        if taken:
+            raise ConfigError(f"These tool names belong to ADK or deepagents, pick others: {', '.join(taken)}")
+        self.model, self.models = model, models
+        self.on_pause = on_pause
+        self.base_dir = Path(base_dir) if base_dir else Path.cwd()
+        self.state_dir = Path(state_dir) if state_dir else Path.cwd() / ".adk" / self.spec.name
+        self.extra_sinks = list(sinks)
+        pmap = self.spec.permission_map
+        if permission_map is None and pmap is not None:
+            permission_map = PermissionMap(pmap.roles, tools=pmap.tools, allowances=pmap.allowances)
+        self.permission_map = permission_map
+        self.authenticator = Authenticator(self.spec, http=http)  # refuses auth "none" in production, right here
+        self.store = RunStore(self.state_dir)
+        self.revoked_file = self.state_dir / "revoked.json"
+        revoked = set(json.loads(self.revoked_file.read_text(encoding="utf-8"))) if self.revoked_file.exists() else set()
+        self.authorizer = Authorizer(permission_map=permission_map, decider=decider, tools=tool_registry(self.tools, []),
+                                     revoked=revoked)
+        self.runner = Runner(self)
+        self._attached: dict[str, Attached] = {}
+        self.mcp_report: list[dict[str, Any]] = []
+
+    @classmethod
+    def from_file(cls, path: str | Path, **kwargs: Any) -> Agent:
+        path = Path(path).resolve()
+        kwargs.setdefault("base_dir", path.parent)
+        kwargs.setdefault("state_dir", path.parent / ".adk" / path.stem)
+        return cls(AgentSpec.from_toml(path), **kwargs)
+
+    # ---- running, from sync code ------------------------------------------------------------------------
+    def run(self, text: str, *, user: Any = None, thread_id: str | None = None, continuous: bool | None = None) -> RunRecord:
+        """Runs until the run ends, or needs an approval or a person. `.output` holds the reply.
+
+        `user`: a bearer token (the human on whose behalf this runs; none means autonomous). With auth "none", an
+        `Identity` is accepted too, for development. In async code use `await agent.arun(...)`.
+        """
+        return asyncio.run(self.arun(text, user=user, thread_id=thread_id, continuous=continuous))
+
+    def approve(self, run_id: str, approval_id: str, decision: str = "approve", *, by: str | None = None, note: str | None = None) -> RunRecord:
+        return asyncio.run(self.aapprove(run_id, approval_id, decision, by=by, note=note))
+
+    def resume(self, run_id: str, *, user: Any = None) -> RunRecord:
+        return asyncio.run(self.aresume(run_id, user=user))
+
+    def cancel(self, run_id: str) -> RunRecord:
+        return asyncio.run(self.runner.cancel(run_id))
+
+    def serve(self, host: str = "127.0.0.1", port: int = 8000, **uvicorn_options: Any) -> None:
+        import uvicorn
+
+        from .server import create_app
+
+        uvicorn.run(create_app(self), host=host, port=port, **uvicorn_options)
+
+    # ---- running, from async code -----------------------------------------------------------------------
+    async def acancel(self, run_id: str, reason: str = "cancelled") -> RunRecord:
+        return await self.runner.cancel(run_id, reason)
+
+    async def principal_for(self, user: Any) -> Principal:
+        if isinstance(user, Identity):
+            if self.spec.auth.mode != "none":
+                raise ConfigError("With auth enabled, pass a token as `user`, not an Identity.")
+            principal = await self.authenticator.principal(None)
+            return principal.model_copy(update={"human": user, "delegation": "direct"})
+        return await self.authenticator.principal(user)
+
+    async def arun(self, text: str, *, user: Any = None, thread_id: str | None = None, continuous: bool | None = None,
+                   run_id: str | None = None) -> RunRecord:
+        run = await self.runner.start(text, await self.principal_for(user), thread_id=thread_id, continuous=continuous,
+                                      run_id=run_id)
+        return await self.runner.wait(run.id)
+
+    async def aapprove(self, run_id: str, approval_id: str, decision: str = "approve", *, by: str | None = None, note: str | None = None) -> RunRecord:
+        await self.runner.approve(run_id, approval_id, decision, by=by, note=note)
+        return await self.runner.wait(run_id)
+
+    async def aresume(self, run_id: str, *, user: Any = None) -> RunRecord:
+        principal = await self.principal_for(user) if user is not None else None
+        await self.runner.resume(run_id, principal=principal)
+        return await self.runner.wait(run_id)
+
+    def get(self, run_id: str) -> RunRecord | None:
+        return self.store.get(run_id)
+
+    def events(self, run_id: str) -> list[dict[str, Any]]:
+        return self.store.event_log(run_id)
+
+    # ---- control ----------------------------------------------------------------------------------------
+    def revoke(self, identity_id: str) -> None:
+        """This identity is gone: every run that involves it pauses at its next step, and on_pause is called."""
+        self.authorizer.revoked.add(identity_id)
+        self.revoked_file.write_text(json.dumps(sorted(self.authorizer.revoked)), encoding="utf-8")
+
+    def restore(self, identity_id: str) -> None:
+        self.authorizer.revoked.discard(identity_id)
+        self.revoked_file.write_text(json.dumps(sorted(self.authorizer.revoked)), encoding="utf-8")
+
+    def kill(self, reason: str = "kill switch") -> None:
+        """Stops every run and refuses new ones, across restarts too, until `revive`."""
+        asyncio.run(self.runner.kill(reason))
+
+    def revive(self) -> None:
+        self.runner.revive()
+
+    # ---- wiring -----------------------------------------------------------------------------------------
+    def sinks_for(self, *, for_run: bool = True) -> list[TelemetrySink]:
+        sinks: list[TelemetrySink] = [*([_StoreSink(self.store)] if for_run else []), *self.extra_sinks]
+        if self.spec.telemetry.otel:
+            sinks.append(OtelSink())
+        if self.spec.telemetry.jsonl:
+            path = Path(self.spec.telemetry.jsonl)
+            sinks.append(JsonlSink(path if path.is_absolute() else self.base_dir / path))
+        return sinks
+
+    async def attach(self, telemetry: Telemetry | None = None) -> list[Any]:
+        """Custom tools plus MCP tools. Servers that are up stay attached; failed ones are tried again next turn."""
+        reports = []
+        for entry in self.spec.mcp:
+            name = entry if isinstance(entry, str) else entry.name
+            known = self._attached.get(name)
+            if not (known and known.ok):
+                known = self._attached[name] = await attach_one(entry, self.authenticator)
+                if telemetry:
+                    telemetry.emit("mcp.attach", **known.report())
+                if not known.ok and known.server.required:
+                    raise ConfigError(f"Required MCP server {name} did not attach: {known.error}")
+            reports.append(known.report())
+        self.mcp_report = reports
+        self.authorizer.tools = tool_registry(self.tools, list(self._attached.values()))
+        return [*self.tools, *(t for a in self._attached.values() for t in a.tools)]
+
+    async def capabilities(self, principal: Principal | None = None) -> dict[str, Any]:
+        """What this agent is made of, and what it may do for this principal. Local answers; a decider may narrow further."""
+        await self.attach()
+        principal = principal or await self.authenticator.principal(None)
+        authz = self.authorizer
+        tools = []
+        names = {**{n: None for n in BUILTIN_TOOLS}, **authz.tools}
+        required: set[str] = set()
+        for name in names:
+            info = authz.tools.get(name)
+            needed, why = authz.required(name)
+            required |= set(needed or [])
+            tools.append({"name": name, "source": info.source if info else ("subagent" if name == "task" else "builtin"),
+                          "requires": needed, "undeclared": why == "undeclared_tool",
+                          "needs_approval": any(fnmatch.fnmatchcase(p, normalize(a)) or fnmatch.fnmatchcase(p, a)
+                                                for a in self.spec.approvals for p in [name, *(needed or [])])})
+        declared = {normalize(p) for p in self.spec.permissions}
+        granted = {p: d.allow for p, d in authz.effective(principal, required | declared).items()}
+        return {"agent": self.spec.name, "version": self.spec.version, "tools": tools,
+                "skills": self.spec.skills, "knowledge": self.spec.knowledge, "mcp": self.mcp_report,
+                "subagents": [s.name for s in self.spec.subagents],
+                "permissions": {"required": sorted(required), "declared": sorted(declared), "granted": sorted(p for p, ok in granted.items() if ok),
+                                "denied": sorted(p for p, ok in granted.items() if not ok)},
+                "holder": principal.holder.id if principal.holder else None, "human": principal.human.id if principal.human else None}
+
+
+class _StoreSink:
+    def __init__(self, store: RunStore) -> None:
+        self.store = store
+
+    def emit(self, event: dict[str, Any]) -> None:
+        self.store.append_event(event)
