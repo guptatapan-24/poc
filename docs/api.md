@@ -65,7 +65,10 @@ A run's `stop_reason` is plain text, and its status is one of `running`, `idle`,
 `id, thread_id, agent, input, trigger, continuous, status, stop_reason, output, principal, turns, steps, tokens_in,
 tokens_out, spend_usd, active_seconds, failures, goal_summary, next_turn_at, approvals, created_at, updated_at`, and since
 0.2.0 `planning, plan, meta, graph_thread` (`brief` is kept but not shown).
-Each of `approvals`: `id, interrupt_id, tool, args_preview, permissions, decision, by, note`. A plan waiting for a person
+Each of `approvals`: `id, interrupt_id, tool, args_preview, permissions, decision, by, note`. An `always` answer is kept per thread
+and per principal (the human, else the agent; `local` with auth `none`): it never applies to anyone else on that thread.
+A thread belongs to the principal that used it first; another principal starting a run on it gets `ThreadForbidden`
+(HTTP 403). A plan waiting for a person
 is one entry with `id = "plan"`, `tool = "plan"` and an empty `interrupt_id`.
 `plan`: `title, steps, risks, status` (`proposed`, `approved`, `rejected`), `source` (`model`, `fallback`, `edited`),
 `revisions, by`.

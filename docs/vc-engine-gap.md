@@ -78,7 +78,7 @@ product: it is about that product's domain, UI or host), **dropped** (not worth 
 |---|---|---|---|
 | A gated call pauses on a LangGraph `interrupt()`; the run waits, then resumes with the answer | `middleware/permissions.py:357-382` | yes, `Approvals` inside `Authz` | has (ADK also re-checks permissions on resume) |
 | A tool can flag itself as needing a yes (`metadata["needs_confirmation"]`) | `middleware/permissions.py:202-203`, `:321` | spec patterns only | **added**: `@needs_approval` and the metadata flags, `authz.py:104-118`; shown in `capabilities()` |
-| "Always allow (this chat)": a yes remembered per thread | `middleware/permissions.py:117-140`, `:380-381` | approve / reject only | **added**: decision `always`, `RunStore.allowed/allow` (`context.py:281-288`), event `approval.remembered`. Permissions are still enforced on every call |
+| "Always allow (this chat)": a yes remembered per thread | `middleware/permissions.py:117-140`, `:380-381` | approve / reject only | **added**: decision `always`, kept per thread AND principal (`RunStore.allowed/allow`, `context.py`), event `approval.remembered`. Threads are owned by their first principal (`ThreadForbidden`, HTTP 403). Permissions are still enforced on every call |
 | Free-text answer | `middleware/permissions.py:143-156` | `note` | has |
 | Ask mode: everything but reads asks, reads judged by tool-name regex | `middleware/permissions.py:41-76`, `:335-336` | permissions and approval patterns | product: name heuristics belong to its tool set; ADK gates by declared permission (`approvals = ["*:write"]`) |
 | Name-regex "sensitive" tools ask, fail closed; flow-tool allowlist | `middleware/permissions.py:173-185`, `:230-240` | undeclared tools are denied once a permission map exists | product |

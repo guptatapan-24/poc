@@ -232,7 +232,7 @@ class Approvals(AgentMiddleware):
 
     def remembered(self, tool: str) -> bool:
         store = self.ctx.allowances
-        return store is not None and tool in store.allowed(self.ctx.run.thread_id)
+        return store is not None and tool in store.allowed(self.ctx.run.thread_id, self.ctx.owner_key())
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         call = request.tool_call
@@ -240,7 +240,7 @@ class Approvals(AgentMiddleware):
         hits = self.gated(name, getattr(request, "tool", None))
         if not hits:
             return await handler(request)
-        if self.remembered(name):  # a person answered "always" for this tool on this thread
+        if self.remembered(name):  # this principal answered "always" for this tool on this thread
             self.ctx.telemetry.emit("approval.remembered", tool=name, call_id=call.get("id"))
             return await handler(request)
         answer = interrupt({"kind": "approval", "id": str(call.get("id") or ""), "tool": name,
@@ -249,7 +249,7 @@ class Approvals(AgentMiddleware):
         self.ctx.telemetry.emit("approval.answered", tool=name, call_id=call.get("id"), decision=decision,
                                 by=(answer or {}).get("by") if isinstance(answer, dict) else None)
         if decision == "always" and self.ctx.allowances is not None:
-            self.ctx.allowances.allow(self.ctx.run.thread_id, name)
+            self.ctx.allowances.allow(self.ctx.run.thread_id, self.ctx.owner_key(), name)
         if decision in ("approve", "always"):
             return await handler(request)
         note = (answer or {}).get("note") if isinstance(answer, dict) else None

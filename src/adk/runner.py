@@ -19,7 +19,7 @@ from langgraph.types import Command
 
 from . import pitfalls
 from .compile import _resolve, build_graph, open_checkpointer
-from .context import TERMINAL, Approval, RunContext, RunRecord
+from .context import TERMINAL, Approval, RunContext, RunRecord, principal_key
 from .cron import Cron
 from .errors import ConfigError, LimitExceeded, RunPaused, RunStopped, Stalled
 from .middleware import STEER
@@ -36,6 +36,10 @@ CONTINUE = "Continue working towards the goal."
 
 class Conflict(Exception):
     """The request does not fit the run's state. The message is safe to show."""
+
+
+class ThreadForbidden(Conflict):
+    """The thread belongs to another principal. HTTP 403."""
 
 
 class Runner:
@@ -64,15 +68,20 @@ class Runner:
         if run_id:  # the host's own name for this run: started again elsewhere, it finds its own turns in the checkpoint
             run.id = run_id
         run.thread_id = thread_id or run.id
+        owner = principal_key(principal, local=spec.auth.mode == "none")
         if thread_id:
+            recorded = self.store.thread_owner(thread_id)
+            if recorded is not None and recorded != owner:
+                raise ThreadForbidden("That thread belongs to someone else.")
             human = principal.human.id if principal.human else None
-            for other in self.store.all():
+            for other in self.store.all():  # threads used before owners were recorded
                 if other.thread_id != thread_id or other.id == run.id:
                     continue
                 if (other.principal.human.id if other.principal.human else None) != human:
-                    raise Conflict("That thread belongs to someone else.")
+                    raise ThreadForbidden("That thread belongs to someone else.")
                 if other.status in ("running", "idle", "waiting_approval"):
                     raise Conflict("That thread already has an active run.")
+        self.store.claim_thread(run.thread_id, owner)
         self.store.save(run)
         ctx = self._context(run)
         ctx.telemetry.emit("run.start", trigger=trigger, continuous=run.continuous, thread_id=run.thread_id,

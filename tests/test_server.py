@@ -356,3 +356,14 @@ async def test_plan_first_over_http(make_agent, token_mode):
         assert answered.status_code == 202
         done = await wait_status(http, run_id, "done", headers=bearer())
     assert done["output"] == "built" and done["plan"]["steps"] == ["only one"] and done["plan"]["by"] == "alice"
+
+
+async def test_another_principals_thread_is_forbidden_over_http(make_agent, token_mode):
+    agent = make_agent(model=ScriptedModel(script=["x"] * 4), **token_mode)
+    async with Client(agent) as http:
+        run_id = (await http.post("/runs", json={"input": "go", "thread_id": "T"}, headers=bearer())).json()["id"]
+        await wait_status(http, run_id, "done", headers=bearer())
+        other = await http.post("/runs", json={"input": "mine", "thread_id": "T"}, headers=bearer(token(sub="mallory")))
+        assert other.status_code == 403 and other.json()["error"] == "forbidden"
+        again = await http.post("/runs", json={"input": "more", "thread_id": "T"}, headers=bearer())
+        assert again.status_code == 202

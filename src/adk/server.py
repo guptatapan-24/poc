@@ -24,7 +24,7 @@ from .auth import MIN_SECRET_BYTES
 from .authz import Principal, local_decision
 from .context import TERMINAL, RunRecord
 from .errors import AuthError, ConfigError
-from .runner import Conflict
+from .runner import Conflict, ThreadForbidden
 from .telemetry import Telemetry
 
 log = logging.getLogger("adk")
@@ -280,6 +280,8 @@ def _guard(handler: Callable[[Request], Awaitable[Response]]) -> Callable[[Reque
     async def guarded(request: Request) -> Response:
         try:
             return await handler(request)
+        except ThreadForbidden as e:
+            return _error(403, "forbidden", str(e))
         except Conflict as e:
             return _error(409, "conflict", str(e))
         except ConfigError as e:

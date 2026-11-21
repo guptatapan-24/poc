@@ -24,6 +24,14 @@ TERMINAL = ("done", "stopped", "cancelled", "failed")
 WARN_AT = 0.8
 
 
+def principal_key(principal: Principal, *, local: bool = False) -> str:
+    """Who a thread and its "always" answers belong to: the human, else the agent acting on its own. With auth `none`
+    and no human, every caller is the same local user: "local"."""
+    if principal.human is not None:
+        return f"human:{principal.human.id}"
+    return "local" if local else f"agent:{principal.agent.id}"
+
+
 class Approval(BaseModel):
     id: str = Field(description="The tool call's id. Use it to answer.")
     interrupt_id: str
@@ -173,6 +181,9 @@ class RunContext:
         self.run.active_seconds = self.seconds_used()
         self.turn_started = None
 
+    def owner_key(self) -> str:
+        return principal_key(self.run.principal, local=self.spec.auth.mode == "none")
+
     def check_stop(self) -> None:
         reason = self.stop_requested or self.killed()
         if reason:
@@ -274,27 +285,44 @@ class RunStore:
                 return False
             return self.claim()
 
-    # ---- "always" answers to approvals, per thread -----------------------------------------------------
-    def _allowances_path(self) -> Path:
-        return self.lease_path.parent / "allowances.json"
-
-    def allowed(self, thread_id: str) -> set[str]:
+    # ---- small JSON maps beside the run records --------------------------------------------------------
+    def _read_map(self, name: str) -> dict[str, Any]:
         try:
-            data = json.loads(self._allowances_path().read_text(encoding="utf-8"))
+            data = json.loads((self.lease_path.parent / name).read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return set()
-        return set(data.get(thread_id) or []) if isinstance(data, dict) else set()
+            return {}
+        return data if isinstance(data, dict) else {}
 
-    def allow(self, thread_id: str, tool: str) -> None:
-        path = self._allowances_path()
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        data[thread_id] = sorted({*(data.get(thread_id) or []), tool})
+    def _write_map(self, name: str, data: dict[str, Any]) -> None:
+        path = self.lease_path.parent / name
         tmp = path.with_suffix(f".{self.owner}.tmp")
         tmp.write_text(json.dumps(data), encoding="utf-8")
         os.replace(tmp, path)
+
+    # ---- who owns a thread ------------------------------------------------------------------------------
+    def thread_owner(self, thread_id: str) -> str | None:
+        owner = self._read_map("threads.json").get(thread_id)
+        return owner if isinstance(owner, str) else None
+
+    def claim_thread(self, thread_id: str, owner: str) -> None:
+        """Records the first principal to use a thread; an existing owner is never replaced."""
+        data = self._read_map("threads.json")
+        if thread_id not in data:
+            data[thread_id] = owner
+            self._write_map("threads.json", data)
+
+    # ---- "always" answers to approvals, per thread AND principal ---------------------------------------
+    def allowed(self, thread_id: str, owner: str) -> set[str]:
+        entry = self._read_map("allowances.json").get(thread_id)
+        tools = entry.get(owner) if isinstance(entry, dict) else None  # anything else: fail closed
+        return set(tools) if isinstance(tools, list) else set()
+
+    def allow(self, thread_id: str, owner: str, tool: str) -> None:
+        data = self._read_map("allowances.json")
+        entry = data.get(thread_id) if isinstance(data.get(thread_id), dict) else {}
+        entry[owner] = sorted({*(entry.get(owner) or []), tool})
+        data[thread_id] = entry
+        self._write_map("allowances.json", data)
 
     def renew(self) -> None:
         os.utime(self.lease_path)

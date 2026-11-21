@@ -26,7 +26,10 @@ HTTP calls keep working unchanged.
   capped at 8 items.
 - **Parallel cap**: `limits.max_parallel_tasks` caps the sub-agent `task` calls started from one model reply.
 - **Approvals**: `@needs_approval` (and tool metadata `needs_confirmation`) gates a tool without a spec entry; the answer
-  `always` approves the tool for the rest of the thread (event `approval.remembered`). Permissions are still enforced.
+  `always` approves the tool for the rest of the thread, for that principal only (event `approval.remembered`).
+  Permissions are still enforced.
+- **Thread ownership**: a thread is recorded to the principal that used it first (`<state_dir>/threads.json`); another
+  principal starting a run on it gets `ThreadForbidden`, HTTP 403 (was a 409 based on earlier run records only).
 - **Limits**: `soft_seconds`, a soft time budget the agent is told about (event `limit.soft`); `retry_backoff_max_seconds`
   (was a fixed 60).
 - **Inbox**: steering messages ask for a one-line acknowledgement; blank ones are skipped; a message that arrives after
