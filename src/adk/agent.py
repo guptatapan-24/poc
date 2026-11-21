@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from langchain.agents.middleware import AgentMiddleware
+
 from .auth import Authenticator
 from .authz import BUILTIN_TOOLS, INTERNAL_TOOLS, Authorizer, Identity, PermissionMap, PolicyDecider, Principal, normalize
 from .compile import as_tool, tool_registry
@@ -24,13 +26,18 @@ class Agent:
 
     Only `name` and `prompt` are required. In Python you may add `tools`, a `model` object, a `permission_map`, a
     `decider` (a host answering permission checks), `sinks` and `on_pause` (called when a run needs a person).
+
+    A product built on ADK extends it here, without forking: `middleware` (instances, or `factory(ctx, main)` called
+    every turn; see `adk.middleware.extension_middleware`) and `pitfalls_from` (`fn(run) -> list[str]`, lessons added
+    to the prompt). A run's `meta` carries the product's own labels to its middleware.
     """
 
     def __init__(self, spec: AgentSpec | dict[str, Any] | None = None, *, tools: Iterable[Any] = (), model: Any = None,
                  models: dict[str, Any] | None = None, permission_map: PermissionMap | None = None,
                  decider: PolicyDecider | None = None, sinks: Iterable[TelemetrySink] = (),
                  on_pause: Callable[[RunRecord, str], None] | None = None, state_dir: str | Path | None = None,
-                 base_dir: str | Path | None = None, http: Any = None, **fields: Any) -> None:
+                 base_dir: str | Path | None = None, http: Any = None, middleware: Iterable[Any] = (),
+                 pitfalls_from: Callable[[RunRecord], Iterable[str]] | None = None, **fields: Any) -> None:
         if isinstance(spec, AgentSpec):
             if fields:
                 raise ConfigError(f"Pass either a spec or fields, not both: {', '.join(fields)}")
@@ -43,6 +50,10 @@ class Agent:
             raise ConfigError(f"These tool names belong to ADK or deepagents, pick others: {', '.join(taken)}")
         self.model, self.models = model, models
         self.on_pause = on_pause
+        self.middleware = list(middleware)
+        if any(not (isinstance(m, AgentMiddleware) or callable(m)) for m in self.middleware):
+            raise ConfigError("middleware entries are AgentMiddleware instances or factory(ctx, main) callables.")
+        self.pitfalls_from = pitfalls_from
         self.base_dir = Path(base_dir) if base_dir else Path.cwd()
         self.state_dir = Path(state_dir) if state_dir else Path.cwd() / ".adk" / self.spec.name
         self.extra_sinks = list(sinks)
@@ -68,16 +79,22 @@ class Agent:
         return cls(AgentSpec.from_toml(path), **kwargs)
 
     # ---- running, from sync code ------------------------------------------------------------------------
-    def run(self, text: str, *, user: Any = None, thread_id: str | None = None, continuous: bool | None = None) -> RunRecord:
+    def run(self, text: str, *, user: Any = None, thread_id: str | None = None, continuous: bool | None = None,
+            brief: str | None = None, plan: bool | None = None, meta: dict[str, Any] | None = None) -> RunRecord:
         """Runs until the run ends, or needs an approval or a person. `.output` holds the reply.
 
         `user`: a bearer token (the human on whose behalf this runs; none means autonomous). With auth "none", an
-        `Identity` is accepted too, for development. In async code use `await agent.arun(...)`.
+        `Identity` is accepted too, for development. `plan` overrides `plan.enabled` for this run, `brief` is background
+        for the plan and the work, `meta` the host's own labels. In async code use `await agent.arun(...)`.
         """
-        return asyncio.run(self.arun(text, user=user, thread_id=thread_id, continuous=continuous))
+        return asyncio.run(self.arun(text, user=user, thread_id=thread_id, continuous=continuous, brief=brief, plan=plan,
+                                     meta=meta))
 
-    def approve(self, run_id: str, approval_id: str, decision: str = "approve", *, by: str | None = None, note: str | None = None) -> RunRecord:
-        return asyncio.run(self.aapprove(run_id, approval_id, decision, by=by, note=note))
+    def approve(self, run_id: str, approval_id: str, decision: str = "approve", *, by: str | None = None, note: str | None = None,
+                plan: list[str] | None = None) -> RunRecord:
+        """A tool call: approve, always or reject. The plan (`approval_id="plan"`): approve (`plan` = edited steps),
+        revise (`note` = the change) or reject."""
+        return asyncio.run(self.aapprove(run_id, approval_id, decision, by=by, note=note, plan=plan))
 
     def resume(self, run_id: str, *, user: Any = None) -> RunRecord:
         return asyncio.run(self.aresume(run_id, user=user))
@@ -105,13 +122,15 @@ class Agent:
         return await self.authenticator.principal(user)
 
     async def arun(self, text: str, *, user: Any = None, thread_id: str | None = None, continuous: bool | None = None,
-                   run_id: str | None = None) -> RunRecord:
+                   run_id: str | None = None, brief: str | None = None, plan: bool | None = None,
+                   meta: dict[str, Any] | None = None) -> RunRecord:
         run = await self.runner.start(text, await self.principal_for(user), thread_id=thread_id, continuous=continuous,
-                                      run_id=run_id)
+                                      run_id=run_id, brief=brief, plan=plan, meta=meta)
         return await self.runner.wait(run.id)
 
-    async def aapprove(self, run_id: str, approval_id: str, decision: str = "approve", *, by: str | None = None, note: str | None = None) -> RunRecord:
-        await self.runner.approve(run_id, approval_id, decision, by=by, note=note)
+    async def aapprove(self, run_id: str, approval_id: str, decision: str = "approve", *, by: str | None = None, note: str | None = None,
+                       plan: list[str] | None = None) -> RunRecord:
+        await self.runner.approve(run_id, approval_id, decision, by=by, note=note, plan=plan)
         return await self.runner.wait(run_id)
 
     async def aresume(self, run_id: str, *, user: Any = None) -> RunRecord:
@@ -183,8 +202,9 @@ class Agent:
             required |= set(needed or [])
             tools.append({"name": name, "source": info.source if info else ("subagent" if name == "task" else "builtin"),
                           "requires": needed, "undeclared": why == "undeclared_tool",
-                          "needs_approval": any(fnmatch.fnmatchcase(p, normalize(a)) or fnmatch.fnmatchcase(p, a)
-                                                for a in self.spec.approvals for p in [name, *(needed or [])])})
+                          "needs_approval": bool(info and info.approval) or any(
+                              fnmatch.fnmatchcase(p, normalize(a)) or fnmatch.fnmatchcase(p, a)
+                              for a in self.spec.approvals for p in [name, *(needed or [])])})
         declared = {normalize(p) for p in self.spec.permissions}
         granted = {p: d.allow for p, d in authz.effective(principal, required | declared).items()}
         return {"agent": self.spec.name, "version": self.spec.version, "tools": tools,

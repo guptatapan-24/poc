@@ -45,9 +45,15 @@ class Limits(_Model):
     max_failures: int = Field(3, gt=0, description="Consecutive failed turns before the run pauses.")
     model_retries: int = Field(4, ge=0, description="Retries of a transient model error.")
     retry_backoff_seconds: float = Field(2, ge=0)
+    retry_backoff_max_seconds: float = Field(60, gt=0, description="The longest wait between two model retries.")
     tool_output_chars: int = Field(40_000, ge=0, description="Longest tool output kept in context. 0 is no cap.")
     trim_at_tokens: int = Field(120_000, ge=0, description="Stub old tool outputs above this estimate. 0 is off.")
     max_turns: int | None = Field(None, gt=0, description="A continuous run stops after this many turns.")
+    soft_seconds: float | None = Field(
+        None, gt=0, description="A soft time budget: the agent is told the time used and left at 50, 80, 100 and 150 % "
+                                "of it. Never a stop; max_seconds is.")
+    max_parallel_tasks: int | None = Field(
+        None, gt=0, description="Most sub-agent `task` calls run from one model reply; the rest are refused with a note.")
 
     @field_validator("end_date")
     @classmethod
@@ -156,6 +162,19 @@ class Price(_Model):
     cache_write: float | None = Field(None, ge=0)
 
 
+class PlanSpec(_Model):
+    """Plan first: one cheap model call writes a plan, a person or the engine approves it, and the work starts from a
+    fresh context holding only the request, the approved plan and the optional brief."""
+
+    enabled: bool = False
+    model: str | None = Field(None, description="Tier or id of the planning call. Default: the agent's model.")
+    approval: Literal["auto", "person"] = Field("auto", description="'person' waits for a yes on the plan.")
+    fresh_context: bool = Field(True, description="The work runs on a checkpoint thread of its own, without the "
+                                                  "thread's earlier transcript.")
+    max_steps: int = Field(8, gt=0, le=30, description="Most steps in a plan.")
+    instructions: str = Field("", description="Added to the planner's prompt: what a good plan looks like here.")
+
+
 class TelemetrySpec(_Model):
     capture: Literal["metadata", "preview", "full"] = Field(
         "preview", description="'full' records prompts and needs the agent to hold telemetry:capture_full.")
@@ -172,6 +191,8 @@ class AgentSpec(_Model):
     skills: list[str] = Field(default_factory=list, description="Directories that hold skill folders with SKILL.md.")
     knowledge: list[str] = Field(default_factory=list, description="Directories mounted read-only at /knowledge/.")
     memory: list[str] = Field(default_factory=list, description="AGENTS.md style files loaded into the prompt.")
+    pitfalls: list[str] = Field(default_factory=list, description="Files of known pitfalls, one per line, added to the "
+                                                                  "main agent's prompt.")
     mcp: list[McpServer | str] = Field(default_factory=list, description="A bare name reads ADK_MCP_<NAME>_URL.")
     permissions: list[str] = Field(default_factory=list, description="What the agent may ever do.")
     deny: list[str] = Field(default_factory=list, description="Never allowed for this agent; deny wins.")
@@ -179,6 +200,7 @@ class AgentSpec(_Model):
     trigger: Trigger = Field(default_factory=Trigger)
     limits: Limits = Field(default_factory=Limits)
     subagents: list[Subagent] = Field(default_factory=list)
+    plan: PlanSpec = Field(default_factory=PlanSpec)
     telemetry: TelemetrySpec = Field(default_factory=TelemetrySpec)
     auth: AuthSpec = Field(default_factory=AuthSpec)
     holder: HolderSpec | None = None

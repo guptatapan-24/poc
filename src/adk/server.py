@@ -163,7 +163,12 @@ class Api:
         text = body.get("input")
         if not isinstance(text, str) or not text.strip():
             return _error(400, "input_required", 'Send {"input": "what the agent should do"}.')
-        run = await self.runner.start(text, caller, thread_id=body.get("thread_id"), continuous=body.get("continuous"))
+        plan, brief, meta = body.get("plan"), body.get("brief"), body.get("meta")
+        if plan is not None and not isinstance(plan, bool) or brief is not None and not isinstance(brief, str) \
+                or meta is not None and not isinstance(meta, dict):
+            return _error(400, "bad_field", "plan is true or false, brief is text, meta is an object.")
+        run = await self.runner.start(text, caller, thread_id=body.get("thread_id"), continuous=body.get("continuous"),
+                                      plan=plan, brief=brief, meta=meta)
         return JSONResponse(run.public(), status_code=202)
 
     async def get(self, request: Request) -> Response:
@@ -189,7 +194,11 @@ class Api:
             return body
         approval = body.get("approval_id") or next((a.id for a in run.approvals if not a.decision), "")
         by = caller.human.id if caller.human else caller.agent.id
-        run = await self.runner.approve(run.id, str(approval), str(body.get("decision", "approve")), by=by, note=body.get("note"))
+        steps = body.get("plan")
+        if steps is not None and not (isinstance(steps, list) and all(isinstance(x, str) for x in steps)):
+            return _error(400, "bad_field", "plan is a list of steps (text).")
+        run = await self.runner.approve(run.id, str(approval), str(body.get("decision", "approve")), by=by,
+                                        note=body.get("note"), plan=steps)
         return JSONResponse(run.public(), status_code=202)
 
     async def cancel(self, request: Request) -> Response:

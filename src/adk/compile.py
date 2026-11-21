@@ -15,7 +15,7 @@ from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from .authz import ToolInfo, declared_requirements
+from .authz import ToolInfo, declared_approval, declared_requirements
 from .context import RunContext
 from .errors import ConfigError
 from .mcp import Attached
@@ -30,15 +30,17 @@ def as_tool(fn: Any) -> BaseTool:
     needed = declared_requirements(fn)
     if needed:
         made.metadata = {**(made.metadata or {}), "adk_requires": needed}
+    if declared_approval(fn):
+        made.metadata = {**(made.metadata or {}), "adk_needs_approval": True}
     return made
 
 
 def tool_registry(custom: list[BaseTool], attached: list[Attached]) -> dict[str, ToolInfo]:
-    out = {t.name: ToolInfo(t.name, "custom", declared_requirements(t)) for t in custom}
+    out = {t.name: ToolInfo(t.name, "custom", declared_requirements(t), declared_approval(t)) for t in custom}
     for item in attached:
         for t in item.tools:
             needed = declared_requirements(t) or ([item.server.permission] if item.server.permission else None)
-            out[t.name] = ToolInfo(t.name, f"mcp:{item.server.name}", needed)
+            out[t.name] = ToolInfo(t.name, f"mcp:{item.server.name}", needed, declared_approval(t))
     return out
 
 
@@ -90,7 +92,7 @@ def _backend(spec: Any, base: Path, mounts: Path | None = None) -> tuple[Any, li
 
 def build_graph(ctx: RunContext, *, tools: list[BaseTool], base_dir: Path, model: Any, models: dict[str, Any] | None,
                 checkpointer: Any, extra_tools: list[BaseTool] = (), system_note: str = "",
-                state_dir: Path | None = None) -> Any:
+                state_dir: Path | None = None, extensions: list[Any] = ()) -> Any:
     spec = ctx.spec
     main_model = model if model is not None else resolve_model(spec.model, models)
     backend, skills, memory, read_only = _backend(spec, base_dir, state_dir / "mounts" if state_dir else None)
@@ -99,7 +101,7 @@ def build_graph(ctx: RunContext, *, tools: list[BaseTool], base_dir: Path, model
         prompt += "\n\nReference documents are under /knowledge/. Read them with your file tools when they help."
     if system_note:
         prompt += "\n\n" + system_note
-    sub_stack = stack(ctx, main=False)
+    sub_stack = stack(ctx, main=False, extensions=extensions)
 
     # An explicit general-purpose entry: the one deepagents adds by itself would not get our middleware
     # (graph.py keeps only middleware that replaces one of its own slots), and would escape enforcement.
@@ -121,7 +123,7 @@ def build_graph(ctx: RunContext, *, tools: list[BaseTool], base_dir: Path, model
         model=main_model,
         tools=[*tools, *extra_tools],
         system_prompt=prompt,
-        middleware=stack(ctx, main=True),
+        middleware=stack(ctx, main=True, extensions=extensions),
         subagents=subagents,
         skills=skills or None,
         memory=memory or None,

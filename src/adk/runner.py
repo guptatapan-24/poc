@@ -17,12 +17,16 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from langgraph.types import Command
 
-from .compile import build_graph, open_checkpointer
+from . import pitfalls
+from .compile import _resolve, build_graph, open_checkpointer
 from .context import TERMINAL, Approval, RunContext, RunRecord
 from .cron import Cron
 from .errors import ConfigError, LimitExceeded, RunPaused, RunStopped, Stalled
+from .middleware import STEER
+from .models import resolve_model
+from .planner import PLAN_APPROVAL, clean_steps, make_plan, plan_message, revise_plan
 from .spec import parse_duration
-from .telemetry import ModelCallRecorder, Telemetry, text_of
+from .telemetry import ModelCallRecorder, Telemetry, preview, text_of
 
 log = logging.getLogger("adk")
 TICK_SECONDS = 0.1
@@ -45,14 +49,18 @@ class Runner:
 
     # ---- the public verbs -------------------------------------------------------------------------------
     async def start(self, text: str, principal: Any, *, thread_id: str | None = None, continuous: bool | None = None,
-                    trigger: str = "manual", wait_first: bool = False, run_id: str | None = None) -> RunRecord:
+                    trigger: str = "manual", wait_first: bool = False, run_id: str | None = None,
+                    brief: str | None = None, plan: bool | None = None, meta: dict[str, Any] | None = None) -> RunRecord:
+        """`plan` overrides `plan.enabled` for this run; `brief` is background for the plan and the work; `meta` is the
+        host's own labels (e.g. what kind of turn this is), read by its middleware through `ctx.run.meta`."""
         if self.kill_reason:
             raise Conflict(f"This agent was killed: {self.kill_reason}")
         spec = self.agent.spec
         if spec.auth.mode != "none" and principal.holder is None:  # every deployed agent answers to someone
             raise ConfigError(f'Auth mode "{spec.auth.mode}" needs a holder: add [holder] id = "..." to the spec, or a holder claim to the token.')
         run = RunRecord(agent=spec.name, input=text, trigger=trigger, principal=principal,
-                        continuous=spec.trigger.continuous if continuous is None else continuous)
+                        continuous=spec.trigger.continuous if continuous is None else continuous,
+                        planning=spec.plan.enabled if plan is None else plan, brief=brief, meta=dict(meta or {}))
         if run_id:  # the host's own name for this run: started again elsewhere, it finds its own turns in the checkpoint
             run.id = run_id
         run.thread_id = thread_id or run.id
@@ -79,15 +87,21 @@ class Runner:
             await asyncio.wait({task})
         return self._get(run_id)
 
-    async def approve(self, run_id: str, approval_id: str, decision: str, *, by: str | None = None, note: str | None = None) -> RunRecord:
+    async def approve(self, run_id: str, approval_id: str, decision: str, *, by: str | None = None, note: str | None = None,
+                      plan: list[str] | None = None) -> RunRecord:
+        """A tool call: approve, always (approve, and do not ask again for this tool on this thread) or reject.
+        The plan (`approval_id="plan"`): approve, with `plan` the edited steps if any; revise, with `note` the change
+        to make (one more planning call, then it waits again); or reject, which ends the run."""
         run = self._get(run_id)
         if run.status != "waiting_approval":
             raise Conflict(f"This run is {run.status}, not waiting for an approval.")
-        if decision not in ("approve", "reject"):
-            raise Conflict("decision must be approve or reject.")
         item = next((a for a in run.approvals if a.id == approval_id), None)
         if item is None:
             raise Conflict("No such approval on this run.")
+        if item.tool == PLAN_APPROVAL and item.interrupt_id == "":
+            return await self._answer_plan(run, decision, by=by, note=note, steps=plan)
+        if decision not in ("approve", "reject", "always"):
+            raise Conflict("decision must be approve, always or reject.")
         item.decision, item.by, item.note = decision, by, note  # type: ignore[assignment]
         self.store.save(run)
         if all(a.decision for a in run.approvals):  # parallel calls wait for each other, on this thread only
@@ -104,6 +118,8 @@ class Runner:
             raise Conflict(f"This run is {run.status} and cannot be resumed.")
         if run_id in self.tasks:
             raise Conflict("This run is already running.")
+        if any(a.tool == PLAN_APPROVAL and a.interrupt_id == "" for a in run.approvals):
+            raise Conflict("This run waits for its plan to be approved, revised or rejected.")
         if principal is not None:
             old, new = run.principal.human, principal.human
             if (old.id if old else None) != (new.id if new else None):
@@ -117,8 +133,15 @@ class Runner:
         ctx.stop_requested = None
         ctx.telemetry.emit("resume", was=was, turns=run.turns)
         paced = self.agent.spec.trigger.every or self.agent.spec.trigger.cron
-        self._spawn(run, run.input if run.turns == 0 else self.agent.spec.trigger.input if paced else CONTINUE)
+        self._spawn(run, self._first_text(run) if run.turns == 0 else self.agent.spec.trigger.input if paced else CONTINUE)
         return run
+
+    @staticmethod
+    def _first_text(run: RunRecord) -> str | None:
+        """The first turn's message: the request, or the request with its approved plan."""
+        if run.plan is not None and run.plan.status == "approved":
+            return plan_message(run.input or "", run.plan, run.brief)
+        return run.input
 
     async def cancel(self, run_id: str, reason: str = "cancelled") -> RunRecord:
         run = self._get(run_id)
@@ -164,7 +187,7 @@ class Runner:
             telemetry = Telemetry(run.id, run.agent, self.agent.sinks_for())
             telemetry.seq = len(self.store.event_log(run.id))
             ctx = RunContext(spec=self.agent.spec, run=run, telemetry=telemetry, authorizer=self.agent.authorizer,
-                             save=self.store.save, killed=lambda: self.kill_reason)
+                             save=self.store.save, killed=lambda: self.kill_reason, allowances=self.store)
             self.contexts[run.id] = ctx
         return ctx
 
@@ -212,6 +235,10 @@ class Runner:
                     if decision.pause:
                         raise RunPaused(decision.reason)
                     raise RunStopped(f"denied: {decision.reason}")
+                if run.planning and run.plan is None and run.turns == 0 and text is not None and command is None:
+                    text = await self._plan_first(ctx, text)
+                    if text is None:  # the plan waits for a person
+                        return
                 paced = bool(self.agent.spec.trigger.every or self.agent.spec.trigger.cron)
                 if paced:  # the same "all quiet" on every firing is healthy; only a turn's own repeats are stuck
                     ctx.seen.clear()
@@ -235,6 +262,13 @@ class Runner:
                 run.turns += 1
                 self.store.save(run)
                 ctx.telemetry.emit("turn.end", turn=run.turns, steps=run.steps, spend_usd=round(run.spend_usd, 6))
+                late = [t for t in run.inbox if t and t.strip()]
+                if late:  # sent after the turn's last model call: answered in one more turn, never dropped
+                    run.inbox = []
+                    self.store.save(run)
+                    ctx.telemetry.emit("inbox.read", count=len(late), after_turn=True)
+                    text = "\n\n".join(STEER.format(text=t) for t in late)
+                    continue
                 if run.goal_summary:
                     self._finish(ctx, "done", "goal_done")
                     return
@@ -342,16 +376,122 @@ class Runner:
 
         return goal_done
 
+    # ---- plan first -------------------------------------------------------------------------------------
+    def _plan_model(self) -> Any:
+        agent, name = self.agent, self.agent.spec.plan.model
+        if name:
+            return resolve_model(name, agent.models)
+        return agent.model if agent.model is not None else resolve_model(agent.spec.model, agent.models)
+
+    def _plan_event(self, ctx: RunContext, kind: str, **extra: Any) -> None:
+        plan = ctx.run.plan
+        assert plan is not None
+        show = ctx.capture != "metadata"
+        ctx.telemetry.emit(kind, steps=len(plan.steps), source=plan.source, revisions=plan.revisions, **extra,
+                           **({"title": plan.title, "plan": plan.steps, "risks": plan.risks} if show else {}))
+
+    def _plan_preview(self, run: RunRecord) -> str:
+        assert run.plan is not None
+        return preview("\n".join(f"{i + 1}. {s}" for i, s in enumerate(run.plan.steps)))
+
+    async def _plan_first(self, ctx: RunContext, text: str) -> str | None:
+        """One planning call. Returns the work's first message, or None when the plan now waits for a person."""
+        run = ctx.run
+        plan = await make_plan(ctx, self._plan_model(), text, run.brief)
+        if plan is None:  # nothing to plan, a plain question: the turn runs as it would without planning
+            run.planning = False
+            self.store.save(run)
+            ctx.telemetry.emit("plan.skipped", reason="nothing_to_plan")
+            return text
+        run.plan = plan
+        self.store.save(run)
+        self._plan_event(ctx, "plan.proposed")
+        if self.agent.spec.plan.approval == "auto":
+            return self._approved(ctx, by="auto")
+        self._wait_for_plan(ctx)
+        return None
+
+    def _wait_for_plan(self, ctx: RunContext) -> None:
+        run = ctx.run
+        item = Approval(id=PLAN_APPROVAL, interrupt_id="", tool=PLAN_APPROVAL, args_preview=self._plan_preview(run))
+        run.approvals, run.status = [item], "waiting_approval"
+        ctx.end_turn()
+        self.store.save(run)
+        ctx.telemetry.emit("approval.requested", id=item.id, tool=item.tool, permissions=[],
+                           args_preview=item.args_preview if ctx.capture != "metadata" else None)
+        self.contexts.pop(run.id, None)
+
+    def _approved(self, ctx: RunContext, *, by: str | None) -> str:
+        run = ctx.run
+        assert run.plan is not None
+        run.plan.status, run.plan.by = "approved", by
+        if self.agent.spec.plan.fresh_context:  # the work's own checkpoint thread: none of the earlier transcript
+            run.graph_thread = f"{run.thread_id}~plan-{run.id}"
+        self.store.save(run)
+        self._plan_event(ctx, "plan.approved", by=by)
+        return plan_message(run.input or "", run.plan, run.brief)
+
+    async def _answer_plan(self, run: RunRecord, decision: str, *, by: str | None, note: str | None,
+                           steps: list[str] | None) -> RunRecord:
+        if decision not in ("approve", "revise", "reject"):
+            raise Conflict("A plan's decision must be approve, revise or reject.")
+        if run.plan is None:
+            raise Conflict("This run has no plan.")
+        if run.id in self.tasks:
+            raise Conflict("This plan is already being revised.")
+        ctx = self._context(run)
+        ctx.telemetry.emit("approval.answered", tool=PLAN_APPROVAL, call_id=PLAN_APPROVAL, decision=decision, by=by)
+        if decision == "reject":
+            run.plan.status, run.plan.by, run.approvals = "rejected", by, []
+            self._finish(ctx, "cancelled", "plan rejected" + (f": {note}" if note else ""))
+            return run
+        if decision == "revise":
+            if not note or not note.strip():
+                raise Conflict("Say what to change in `note`.")
+            ctx.start_turn()
+            try:
+                revised = await revise_plan(ctx, self._plan_model(), run.input or "", run.plan, note, run.brief)
+            except LimitExceeded as e:
+                ctx.telemetry.emit("limit.reached", limit=e.kind, detail=str(e))
+                self._finish(ctx, "stopped", e.kind)
+                return run
+            if revised is None:
+                ctx.telemetry.emit("plan.revise_failed")
+            else:
+                run.plan = revised
+                self._plan_event(ctx, "plan.proposed")
+            self._wait_for_plan(ctx)
+            return run
+        if steps is not None:
+            edited = clean_steps(steps, self.agent.spec.plan.max_steps)
+            if not edited:
+                raise Conflict("An edited plan needs at least one step.")
+            if edited != run.plan.steps:
+                run.plan.steps, run.plan.source = edited, "edited"
+        text = self._approved(ctx, by=by)
+        run.approvals, run.status = [], "running"
+        self.store.save(run)
+        self._spawn(run, text)
+        return run
+
+    def _system_note(self, ctx: RunContext, offer_goal: bool) -> str:
+        agent = self.agent
+        files = [_resolve(p, agent.base_dir) for p in agent.spec.pitfalls]
+        items = pitfalls.collect(files, agent.pitfalls_from, ctx.run,
+                                 on_error=lambda e: ctx.telemetry.emit("pitfalls.failed", error=e))
+        return "\n\n".join(n for n in (GOAL_NOTE if offer_goal else "", pitfalls.note(items)) if n)
+
     async def _turn(self, ctx: RunContext, text: str | None, command: Any) -> str:
         """One graph invocation under the watchdog. Returns 'finished' or 'interrupted'."""
         agent, run = self.agent, ctx.run
         tools = await agent.attach(ctx.telemetry)
         offer_goal = run.continuous and not (agent.spec.trigger.every or agent.spec.trigger.cron)
-        config = {"configurable": {"thread_id": run.thread_id}, "callbacks": [ModelCallRecorder(ctx)]}
+        config = {"configurable": {"thread_id": run.graph_thread or run.thread_id}, "callbacks": [ModelCallRecorder(ctx)]}
         async with open_checkpointer(agent.spec.checkpoint, agent.state_dir) as saver:
             graph = build_graph(ctx, tools=tools, base_dir=agent.base_dir, model=agent.model, models=agent.models, checkpointer=saver,
-                                extra_tools=[self._goal_tool(ctx)] if offer_goal else [], system_note=GOAL_NOTE if offer_goal else "",
-                                state_dir=agent.state_dir)
+                                extra_tools=[self._goal_tool(ctx)] if offer_goal else [],
+                                system_note=self._system_note(ctx, offer_goal), state_dir=agent.state_dir,
+                                extensions=agent.middleware)
             state = await graph.aget_state(config)
             message_id = f"{run.id}-turn-{run.turns}"
             seen = any(getattr(m, "id", None) == message_id for m in (state.values or {}).get("messages", []))

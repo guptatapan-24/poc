@@ -2,13 +2,17 @@
 
 Two layers: known token shapes (regex), and the exact values of secret-looking environment variables of
 this process, so a key that leaks into tool output is replaced even when its shape is unknown.
+
+A host adds its own: `add_patterns` for its token shapes, `add_values` for secrets that never were in the environment
+(keys held in a database, for example). Both are process-wide and only ever widen what is masked.
 """
 
 from __future__ import annotations
 
 import os
 import re
-from typing import Any
+import threading
+from typing import Any, Iterable
 
 MASK = "[REDACTED]"
 
@@ -28,13 +32,38 @@ PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?i)\b((?:api[_-]?key|secret|token|password|passwd|pwd|access[_-]?key|client[_-]?secret)"
                 r"[\"']?\s*[:=]\s*[\"']?)[^\s\"',;]{6,}"), r"\1" + MASK),
 ]
+_EXTRA_PATTERNS: list[tuple[re.Pattern[str], str]] = []
+_EXTRA_VALUES: set[str] = set()
+_LOCK = threading.Lock()
 SECRET_ENV = re.compile(r"(?i)(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE|DSN)")
 MIN_ENV_SECRET = 8
 
 
+def add_patterns(patterns: Iterable[str | re.Pattern[str] | tuple[str | re.Pattern[str], str]]) -> None:
+    """More token shapes to mask: a regex (the whole match is masked) or `(regex, replacement)`."""
+    with _LOCK:
+        for item in patterns:
+            regex, replacement = item if isinstance(item, tuple) else (item, MASK)
+            _EXTRA_PATTERNS.append((re.compile(regex) if isinstance(regex, str) else regex, replacement))
+
+
+def add_values(values: Iterable[str]) -> None:
+    """Exact secret values to mask wherever they appear. Values shorter than 8 characters are ignored: masking them
+    would hide ordinary words and say which word was the secret."""
+    with _LOCK:
+        _EXTRA_VALUES.update(v for v in values if isinstance(v, str) and len(v) >= MIN_ENV_SECRET)
+
+
+def clear_extras() -> None:
+    """Forget what `add_patterns` and `add_values` added (for tests)."""
+    with _LOCK:
+        _EXTRA_PATTERNS.clear()
+        _EXTRA_VALUES.clear()
+
+
 def _env_secrets() -> list[str]:
     values = {v for k, v in os.environ.items() if SECRET_ENV.search(k) and v and len(v) >= MIN_ENV_SECRET}
-    return sorted(values, key=len, reverse=True)
+    return sorted(values | _EXTRA_VALUES, key=len, reverse=True)
 
 
 def redact_text(text: str) -> str:
@@ -43,7 +72,7 @@ def redact_text(text: str) -> str:
     for value in _env_secrets():
         if value in text:
             text = text.replace(value, MASK)
-    for pattern, replacement in PATTERNS:
+    for pattern, replacement in [*PATTERNS, *_EXTRA_PATTERNS]:
         text = pattern.sub(replacement, text)
     return text
 

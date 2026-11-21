@@ -150,6 +150,7 @@ class ModelCallRecorder(BaseCallbackHandler):
         summarizing = meta.get("lc_source") == "summarization"
         self.calls[run_id] = {
             "started": time.time(), "agent": meta.get("lc_agent_name") or self.ctx.spec.name, "summarizing": summarizing,
+            "purpose": meta.get("adk_purpose") or ("summarization" if summarizing else "agent"),
             "context": context_breakdown(batch, params.get("tools")), "count": len(batch),
             "prompt": [{"role": m.type, "content": text_of(m.content)} for m in batch] if self.ctx.capture == "full" else None,
         }
@@ -174,7 +175,7 @@ class ModelCallRecorder(BaseCallbackHandler):
         data: dict[str, Any] = {"model": model, **tokens, "cost_usd": cost,
                                 "latency_ms": int((time.time() - call["started"]) * 1000), "status": "ok",
                                 "messages": call["count"], "context": call["context"],
-                                "purpose": "summarization" if call["summarizing"] else "agent"}
+                                "purpose": call["purpose"]}
         if call["prompt"] is not None:
             data["prompt"] = call["prompt"]
             data["completion"] = text_of(getattr(message, "content", ""))

@@ -336,3 +336,23 @@ async def test_webhook_refuses_a_weak_secret(make_agent, monkeypatch):
         body = b'{"a": 1}'
         response = await http.post("/webhook", content=body, headers={"X-ADK-Signature": _sign(body, "short")})
         assert response.status_code == 503
+
+
+async def test_plan_first_over_http(make_agent, token_mode):
+    plan = '{"needs_plan": true, "title": "t", "steps": ["one", "two"]}'
+    agent = make_agent(model=ScriptedModel(script=["built"]), models={"low": ScriptedModel(script=[plan])},
+                       plan={"enabled": True, "model": "low", "approval": "person"}, **token_mode)
+    async with Client(agent) as http:
+        assert (await http.post("/runs", json={"input": "go", "plan": "yes"}, headers=bearer())).status_code == 400
+        run_id = (await http.post("/runs", json={"input": "go", "brief": "b", "meta": {"kind": "build"}},
+                                  headers=bearer())).json()["id"]
+        waiting = await wait_status(http, run_id, "waiting_approval", headers=bearer())
+        assert waiting["plan"]["steps"] == ["one", "two"] and waiting["approvals"][0]["id"] == "plan"
+        assert "brief" not in waiting and waiting["meta"] == {"kind": "build"}
+        bad = await http.post(f"/runs/{run_id}/approve", json={"approval_id": "plan", "plan": "one"}, headers=bearer())
+        assert bad.status_code == 400
+        answered = await http.post(f"/runs/{run_id}/approve", json={"approval_id": "plan", "plan": ["only one"]},
+                                   headers=bearer())
+        assert answered.status_code == 202
+        done = await wait_status(http, run_id, "done", headers=bearer())
+    assert done["output"] == "built" and done["plan"]["steps"] == ["only one"] and done["plan"]["by"] == "alice"

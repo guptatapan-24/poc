@@ -30,9 +30,21 @@ class Approval(BaseModel):
     tool: str
     args_preview: str = ""
     permissions: list[str] = Field(default_factory=list)
-    decision: Literal["approve", "reject"] | None = None
+    decision: Literal["approve", "reject", "always"] | None = None
     by: str | None = None
     note: str | None = None
+
+
+class Plan(BaseModel):
+    """The plan of a plan-first run. `steps` is what the work starts from once `status` is approved."""
+
+    title: str = ""
+    steps: list[str] = Field(default_factory=list)
+    risks: list[str] = Field(default_factory=list)
+    status: Literal["proposed", "approved", "rejected"] = "proposed"
+    source: Literal["model", "fallback", "edited"] = "model"
+    revisions: int = 0
+    by: str | None = None
 
 
 class RunRecord(BaseModel):
@@ -58,11 +70,17 @@ class RunRecord(BaseModel):
     backoff_seconds: float | None = None  # the last wait of the idle back-off (trigger.idle_backoff)
     approvals: list[Approval] = Field(default_factory=list)
     inbox: list[str] = Field(default_factory=list)
+    planning: bool = Field(False, description="This run plans first (spec `plan.enabled`, or the run's own choice).")
+    plan: Plan | None = None
+    brief: str | None = Field(None, description="Background for the plan and the work, e.g. what exists already.")
+    meta: dict[str, Any] = Field(default_factory=dict, description="The host's own labels for this run, for its "
+                                                                     "middleware and tools. Not used by ADK.")
+    graph_thread: str | None = Field(None, description="The checkpoint thread when it is not thread_id (fresh context).")
     created_at: float = Field(default_factory=time.time)
     updated_at: float = Field(default_factory=time.time)
 
     def public(self) -> dict[str, Any]:
-        return self.model_dump(exclude={"inbox"})
+        return self.model_dump(exclude={"inbox", "brief"})
 
 
 @dataclass
@@ -72,6 +90,7 @@ class RunContext:
     telemetry: Telemetry
     authorizer: Authorizer
     save: Any = lambda *_: None
+    allowances: Any = None  # the RunStore: tools a person said "always" to, per thread
     killed: Any = lambda: None
     stop_requested: str | None = None
     capture: str = "preview"
@@ -81,6 +100,7 @@ class RunContext:
     progress_at: float = field(default_factory=time.time)
     progress_count: int = 0
     seen: set[str] = field(default_factory=set)
+    soft_marks: set[float] = field(default_factory=set)
     base_steps: int = 0
     base_spend: float = 0.0
     base_seconds: float = 0.0
@@ -147,6 +167,7 @@ class RunContext:
         self.touch()
         if self.spec.limits.per == "turn":
             self.base_steps, self.base_spend, self.base_seconds = self.run.steps, self.run.spend_usd, self.run.active_seconds
+            self.soft_marks.clear()
 
     def end_turn(self) -> None:
         self.run.active_seconds = self.seconds_used()
@@ -252,6 +273,28 @@ class RunStore:
             except OSError:
                 return False
             return self.claim()
+
+    # ---- "always" answers to approvals, per thread -----------------------------------------------------
+    def _allowances_path(self) -> Path:
+        return self.lease_path.parent / "allowances.json"
+
+    def allowed(self, thread_id: str) -> set[str]:
+        try:
+            data = json.loads(self._allowances_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return set()
+        return set(data.get(thread_id) or []) if isinstance(data, dict) else set()
+
+    def allow(self, thread_id: str, tool: str) -> None:
+        path = self._allowances_path()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        data[thread_id] = sorted({*(data.get(thread_id) or []), tool})
+        tmp = path.with_suffix(f".{self.owner}.tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, path)
 
     def renew(self) -> None:
         os.utime(self.lease_path)

@@ -101,6 +101,29 @@ def requires(*permissions: str) -> Callable[[Any], Any]:
     return mark
 
 
+def needs_approval(target: Any) -> Any:
+    """`@needs_approval` on a function or a tool: a person says yes before each call (an "always" answer remembers the
+    yes for that thread). Permissions are still checked: a yes never grants what the parties lack."""
+    if hasattr(target, "metadata") and hasattr(target, "name"):
+        target.metadata = {**(target.metadata or {}), "adk_needs_approval": True}
+    else:
+        target.__adk_needs_approval__ = True
+    return target
+
+
+#: Tool metadata keys that mean "ask a person first", ours and the common one other tool sources set.
+APPROVAL_FLAGS = ("adk_needs_approval", "needs_confirmation")
+
+
+def declared_approval(tool: Any) -> bool:
+    """True when the tool itself asks for a person's yes before each call."""
+    meta = getattr(tool, "metadata", None) or {}
+    if any(meta.get(flag) for flag in APPROVAL_FLAGS):
+        return True
+    return any(getattr(fn, "__adk_needs_approval__", False)
+               for fn in (tool, getattr(tool, "func", None), getattr(tool, "coroutine", None)))
+
+
 def declared_requirements(tool: Any) -> list[str] | None:
     """What `@requires` put on this tool, whichever side of `@tool` it was written on."""
     found = (getattr(tool, "metadata", None) or {}).get("adk_requires")
@@ -136,6 +159,7 @@ class ToolInfo:
     name: str
     source: str  # builtin, custom, mcp:<server>, subagent
     requires: list[str] | None = None
+    approval: bool = False  # the tool asks for a person's yes before each call
 
 
 @dataclass

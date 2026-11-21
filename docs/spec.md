@@ -15,7 +15,8 @@ silently drops a limit.
 | `model` | `"mid"` | `high`, `mid`, `low`, or an id like `openai:some-model` |
 | `skills` | `[]` | Folders that hold skill folders with `SKILL.md`. Read-only at `/skills/<n>/` |
 | `knowledge` | `[]` | Folders mounted read-only at `/knowledge/<n>/` |
-| `memory` | `[]` | `AGENTS.md`-style files loaded into the prompt, read-only |
+| `memory` | `[]` | `AGENTS.md`-style files loaded into the prompt, read-only. Only the file is mounted, never its folder |
+| `pitfalls` | `[]` | Files of known pitfalls, one per line, added to the main agent's prompt every turn. See below |
 | `mcp` | `[]` | MCP servers, see below. A bare name reads `ADK_MCP_<NAME>_URL` |
 | `permissions` | `[]` | The most this agent may ever do |
 | `deny` | `[]` | Never allowed; deny wins |
@@ -23,6 +24,7 @@ silently drops a limit.
 | `trigger` | manual | See below. `trigger = "manual"` also works |
 | `limits` | see below | |
 | `subagents` | `[]` | See below |
+| `plan` | off | Plan first. See below |
 | `telemetry` | see below | |
 | `auth` | `none` | See [auth.md](auth.md) |
 | `holder` | none | `{id, roles, permissions, denied}`. Who answers for this agent. Required once auth is on, here or as a token claim |
@@ -47,10 +49,13 @@ Windows, psycopg needs a selector event loop, so run it there through `asyncio.r
 | `stall_seconds` | 300 | No progress for this long restarts from the checkpoint |
 | `max_failures` | 3 | Consecutive failures before the run pauses and calls `on_pause` |
 | `model_retries` | 4 | Retries of a transient model error |
-| `retry_backoff_seconds` | 2 | Doubles each time, at most 60 |
+| `retry_backoff_seconds` | 2 | Doubles each time, at most `retry_backoff_max_seconds` |
+| `retry_backoff_max_seconds` | 60 | The longest wait between two model retries |
 | `tool_output_chars` | 40000 | Longest tool output kept in context. 0 is no cap |
 | `trim_at_tokens` | 120000 | Above this estimate, old tool outputs become one-line stubs. 0 is off |
 | `max_turns` | none | A continuous run stops with `limit_turns` after this many turns |
+| `soft_seconds` | none | A soft time budget. The agent is told the time used and left at 50, 80, 100 and 150 % of it, once each. Never a stop: `max_seconds` is |
+| `max_parallel_tasks` | none | Most sub-agent `task` calls started from one model reply. The others are answered "not started, start it after these finish" |
 
 **Spend fails closed.** With `max_spend_usd` set, a model with no known price stops the run with
 `limit_spend_unpriced` after its first call. A price comes from a gateway (`cost_usd` in response metadata or the
@@ -103,6 +108,34 @@ data, in a clearly marked block, but no marking stops every prompt injection: gi
 
 The general-purpose sub-agent deepagents offers is always present. Every sub-agent runs under the same enforcement,
 limits and telemetry as the agent.
+
+## `[plan]`
+
+Plan first: before any agent runs, one model call writes a short plan. The engine approves it (`approval = "auto"`) or
+a person does, through the same approval API as a gated tool call (approval id `plan`): approve it as it is, approve an
+edited list of steps, ask for a revision with a note (one more planning call, then it waits again), or reject it, which
+ends the run as `cancelled`. The work then starts from a fresh context: the request, the approved plan and the run's
+`brief`, nothing else. A plain question (the planner answers `{"needs_plan": false}`) runs as if planning were off. An
+unreadable or failed planning call falls back to a one-step plan made from the request's first sentence.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Plan the first turn of every run. A run can override it: `run(..., plan=True/False)` |
+| `model` | the agent's | Tier or id of the planning call. A cheap tier (`"low"`) is the usual choice |
+| `approval` | `"auto"` | `"person"` waits for a yes on the plan (`waiting_approval`, approval id `plan`) |
+| `fresh_context` | `true` | The work runs on a checkpoint thread of its own (`graph_thread`), without the thread's earlier transcript. `false` keeps the thread's history and only replaces the first message |
+| `max_steps` | 8 | Most steps in a plan; longer plans are cut |
+| `instructions` | `""` | Added to the planner's prompt: what a good plan looks like for this agent |
+
+The planning call counts like any other: a step against `max_steps`, its tokens and cost, and a `model.call` event with
+`purpose: "plan"`.
+
+## Pitfalls
+
+`pitfalls = ["pitfalls.md"]` adds known pitfalls, lessons from earlier runs, to the main agent's prompt every turn. One
+per line; blank lines, `#` comments and list markers (`- `, `* `) are ignored. In Python, `Agent(pitfalls_from=fn)` adds
+`fn(run) -> list[str]` on top, for lessons kept in a database. At most 8 items of 300 characters, 1,500 in all, whatever
+the sources send. A callable that raises is reported as `pitfalls.failed` and the turn goes on without its items.
 
 ## `[telemetry]`
 
