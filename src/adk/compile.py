@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -45,8 +47,23 @@ def _resolve(path: str, base: Path) -> Path:
     return p if p.is_absolute() else base / p
 
 
-def _backend(spec: Any, base: Path) -> tuple[Any, list[str], list[str], list[str]]:
-    """Files live in the graph's own state (checkpointed, not on disk). Skills, knowledge and memory are read-only mounts."""
+def _memory_copy(file: Path, target: Path) -> Path:
+    """A private copy of one memory file in a directory of its own, so the mount exposes that file and nothing beside it
+    (a `.env` next to an AGENTS.md must stay unreadable). Refreshed every turn, so edits to the file still apply."""
+    if not file.is_file():
+        raise ConfigError(f"memory file not found: {file}")
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True)
+    shutil.copyfile(file, target / file.name)
+    return target
+
+
+def _backend(spec: Any, base: Path, mounts: Path | None = None) -> tuple[Any, list[str], list[str], list[str]]:
+    """Files live in the graph's own state (checkpointed, not on disk). Skills, knowledge and memory are read-only mounts.
+
+    Skills and knowledge mount whole directories, by design. Memory entries are files: each is copied alone into its own
+    directory under `mounts`, never the file's parent directory."""
     routes: dict[str, Any] = {}
     skills, memory, read_only = [], [], []
 
@@ -61,19 +78,22 @@ def _backend(spec: Any, base: Path) -> tuple[Any, list[str], list[str], list[str
         skills.append(f"/skills/{i}/")
     for i, path in enumerate(spec.knowledge):
         mount(f"/knowledge/{i}/", _resolve(path, base), "knowledge")
+    if spec.memory and mounts is None:
+        mounts = Path(tempfile.mkdtemp(prefix="adk-mounts-"))
     for i, path in enumerate(spec.memory):
         file = _resolve(path, base)
-        mount(f"/memory/{i}/", file.parent, "memory")
+        mount(f"/memory/{i}/", _memory_copy(file, mounts / "memory" / str(i)), "memory")  # type: ignore[operator]
         memory.append(f"/memory/{i}/{file.name}")
     backend = CompositeBackend(default=StateBackend(), routes=routes) if routes else StateBackend()
     return backend, skills, memory, read_only
 
 
 def build_graph(ctx: RunContext, *, tools: list[BaseTool], base_dir: Path, model: Any, models: dict[str, Any] | None,
-                checkpointer: Any, extra_tools: list[BaseTool] = (), system_note: str = "") -> Any:
+                checkpointer: Any, extra_tools: list[BaseTool] = (), system_note: str = "",
+                state_dir: Path | None = None) -> Any:
     spec = ctx.spec
     main_model = model if model is not None else resolve_model(spec.model, models)
-    backend, skills, memory, read_only = _backend(spec, base_dir)
+    backend, skills, memory, read_only = _backend(spec, base_dir, state_dir / "mounts" if state_dir else None)
     prompt = spec.prompt
     if spec.knowledge:
         prompt += "\n\nReference documents are under /knowledge/. Read them with your file tools when they help."
