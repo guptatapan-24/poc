@@ -72,6 +72,38 @@ agent = Agent.from_file("agent.toml", tools=[publish])
 agent.run("check today", user=token)   # or agent.serve()
 ```
 
+## Plan first
+
+```toml
+plan = { enabled = true, model = "low", approval = "person" }   # or approval = "auto"
+```
+
+One cheap model call writes a short plan before any agent runs. A person approves it (as it is, edited, or after asking
+for a revision), or the engine does. The work then starts from a fresh context: the request, the approved plan and the
+run's `brief`. Nothing of the planning, and none of the thread's earlier transcript.
+
+```python
+run = agent.run("Add a search box", brief="A recipe site with 40 pages.")
+run = agent.approve(run.id, "plan", plan=["Add the box", "Search titles only"])   # or "revise", note="..."; or "reject"
+```
+
+## Building a product on ADK
+
+A product adds what is its own without forking ADK:
+
+| | How |
+|---|---|
+| Its own middleware and tools | `Agent(middleware=[MyMiddleware(), lambda ctx, main: Other(ctx)])`. They run inside ADK's limits, permissions, approvals and redaction |
+| What kind of turn this is | `agent.run(text, meta={"kind": "chat"}, plan=False)`; middleware reads `ctx.run.meta` |
+| Lessons from earlier runs | `pitfalls = ["pitfalls.md"]`, or `Agent(pitfalls_from=fn)` |
+| A tool that always asks first | `@needs_approval`; a person can answer `always` for the rest of the thread |
+| Its own secret shapes | `adk.redaction.add_patterns([...])`, `add_values([...])` |
+| A time budget the agent sees | `limits = { soft_seconds = 600 }` |
+| At most N sub-agents at once | `limits = { max_parallel_tasks = 5 }` |
+
+[docs/vc-engine-gap.md](docs/vc-engine-gap.md) is the audit that led to these: what a product engine needed, and where
+each item now lives.
+
 ## Models
 
 `model = "mid"` looks at `ADK_MODEL_MID`, then `ADK_MODEL`, then a built-in default for whichever of
@@ -108,6 +140,7 @@ any limit, its end date, or the kill switch. An approval pauses only that thread
 - [docs/spec.md](docs/spec.md): every setting
 - [docs/auth.md](docs/auth.md): auth modes, tokens, permissions
 - [docs/telemetry.md](docs/telemetry.md): events and sinks
+- [CHANGELOG.md](CHANGELOG.md): what changed in each version
 - [examples/](examples): minimal, monitoring on a schedule, on behalf of a person
 
 ## Development

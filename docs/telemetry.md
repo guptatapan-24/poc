@@ -30,18 +30,26 @@ secret-looking environment variables. Full prompts are off by default.
 | `turn.failed` | `kind, detail, failures` |
 | `model.call` | `model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, latency_ms, status, messages, purpose, context`. On failure: `status, error, latency_ms, context`. With full capture: `prompt, completion` |
 | `model.retry` | `attempt, delay_s, error` |
-| `tool.call` | `tool, call_id, source, status, duration_ms, size_chars, args_preview, output_preview` |
+| `tool.start` | `tool, call_id, args_preview`: before the call runs |
+| `tool.call` | `tool, call_id, source, status, duration_ms, size_chars, args_preview, output_preview`. With full capture also `output` (up to 40,000 characters) |
+| `todo` | `count, items` (`text, status`; no items with `metadata` capture): the agent wrote its todo list |
+| `task.capped` | `call_id, cap`: a sub-agent task over `limits.max_parallel_tasks` was not started |
 | `subagent.start`, `subagent.end` | `subagent, call_id`; also `status, size_chars` |
 | `mcp.attach` | `server, ok, tools, error` |
 | `compaction` | `messages`. The summarizer's own call is a `model.call` with `purpose: "summarization"` |
-| `context.trim` | `tokens_before, stubbed` |
-| `approval.requested`, `approval.answered` | `id, tool, permissions, args_preview`; `tool, call_id, decision, by` |
+| `context.trim` | `tokens_before, tokens_saved, stubbed` |
+| `approval.requested`, `approval.answered` | `id, tool, permissions, args_preview`; `tool, call_id, decision, by`. The plan's approval has `tool: "plan"` |
+| `approval.remembered` | `tool, call_id`: a person had answered `always` for this tool on this thread |
+| `plan.proposed`, `plan.approved` | `steps, source, revisions` (and `by` when approved); `title, plan, risks` unless capture is `metadata` |
+| `plan.skipped`, `plan.failed`, `plan.revise_failed` | `reason`; `error`; nothing |
+| `pitfalls.failed` | `error`: the host's pitfalls callable raised |
 | `stall` | `kind` (`stalled` or `no_progress`), `detail, failures` |
 | `resume`, `checkpoint.continue` | `was, ...`; `next` |
 | `authz` | See [auth.md](auth.md) |
 | `auth.rejected` | `reason, path`. Not tied to a run: `run_id` is `"agent"`. Sent to your sinks and OTel, not the run store |
 | `limit.warning`, `limit.reached` | `limit, used`; `limit, detail` |
-| `inbox.read` | `count` |
+| `limit.soft` | `used_seconds, budget_seconds, mark`: the agent was told the time against `limits.soft_seconds` |
+| `inbox.read` | `count`; `after_turn: true` when the messages came after the turn's last model call and start one more turn |
 | `telemetry.capture_refused` | `reason` |
 
 `source` is `builtin`, `custom`, `mcp:<server>`, `skill` (a file read under `/skills/`) or `subagent`. `status` is `ok`,
@@ -55,6 +63,8 @@ Each `model.call` carries `context`:
 {"estimated": true, "method": "chars/4",
  "tokens": {"system_prompt": 900, "skills": 200, "memory": 50, "tool_schemas": 1400, "messages": 300}}
 ```
+
+The planning call of a plan-first run is a `model.call` with `purpose: "plan"`.
 
 `input_tokens` and the other token counts are the provider's real totals. The breakdown is an **estimate** from the prompt
 actually sent, and is labelled so. Skills and memory are told apart by the markers deepagents puts in the system prompt:

@@ -12,14 +12,14 @@ on public package indexes, so a bare `pip install adk` may fetch something else.
 ## Python
 
 ```python
-from adk import Agent, AgentSpec, Identity, PermissionMap, PolicyDecider, Decision, Principal, requires
+from adk import Agent, AgentSpec, Identity, PermissionMap, PolicyDecider, Decision, Principal, requires, needs_approval
 ```
 
 ### `Agent`
 
 ```python
 Agent(spec=None, *, tools=(), model=None, models=None, permission_map=None, decider=None, sinks=(), on_pause=None,
-      state_dir=None, base_dir=None, http=None, **fields)
+      state_dir=None, base_dir=None, http=None, middleware=(), pitfalls_from=None, **fields)
 Agent.from_file(path, **same_keywords)
 ```
 
@@ -35,15 +35,17 @@ Agent.from_file(path, **same_keywords)
 | `state_dir` | Run records, events, default checkpoints. Default `.adk/<name>` (beside the file for `from_file`). |
 | `base_dir` | Relative paths in the spec resolve here. |
 | `http` | An `httpx.AsyncClient` for issuer calls. |
+| `middleware` | A product's own middleware: `AgentMiddleware` instances (main agent only) or `factory(ctx, main)` callables (main agent and sub-agents, every turn). They run inside ADK's stack. Since 0.2.0. |
+| `pitfalls_from` | `fn(run) -> list[str]`: known pitfalls added to the main agent's prompt every turn. Since 0.2.0. |
 
 Construction raises `ConfigError` with a plain message if the spec is invalid, or if auth is `none` under
 `ADK_ENV=production`.
 
 | Method | Does |
 |---|---|
-| `run(text, *, user=None, thread_id=None, continuous=None) -> RunRecord` | Blocks until the run ends or needs someone. |
+| `run(text, *, user=None, thread_id=None, continuous=None, brief=None, plan=None, meta=None) -> RunRecord` | Blocks until the run ends or needs someone. `plan` overrides `plan.enabled` for this run, `brief` is background for the plan and the work, `meta` the host's labels. |
 | `arun(...)` | The same, from async code. Use this inside an event loop. |
-| `approve(run_id, approval_id, decision="approve", *, by=None, note=None)`, `aapprove` | Answers an approval and continues. |
+| `approve(run_id, approval_id, decision="approve", *, by=None, note=None, plan=None)`, `aapprove` | Answers an approval and continues. A tool call: `approve`, `always` (no more questions for that tool on that thread) or `reject`. The plan (`approval_id="plan"`): `approve` (`plan` = edited steps), `revise` (`note` = the change) or `reject`. |
 | `resume(run_id, *, user=None)`, `aresume` | From a pause or a crash, from the checkpoint. A token for the same person renews their proof. |
 | `cancel(run_id)` | Stops one run. |
 | `await acancel(run_id, reason)` | The same, from async code. |
@@ -61,8 +63,37 @@ A run's `stop_reason` is plain text, and its status is one of `running`, `idle`,
 ### `RunRecord`
 
 `id, thread_id, agent, input, trigger, continuous, status, stop_reason, output, principal, turns, steps, tokens_in,
-tokens_out, spend_usd, active_seconds, failures, goal_summary, next_turn_at, approvals, created_at, updated_at`.
-Each of `approvals`: `id, interrupt_id, tool, args_preview, permissions, decision, by, note`.
+tokens_out, spend_usd, active_seconds, failures, goal_summary, next_turn_at, approvals, created_at, updated_at`, and since
+0.2.0 `planning, plan, meta, graph_thread` (`brief` is kept but not shown).
+Each of `approvals`: `id, interrupt_id, tool, args_preview, permissions, decision, by, note`. A plan waiting for a person
+is one entry with `id = "plan"`, `tool = "plan"` and an empty `interrupt_id`.
+`plan`: `title, steps, risks, status` (`proposed`, `approved`, `rejected`), `source` (`model`, `fallback`, `edited`),
+`revisions, by`.
+
+### Extending
+
+```python
+from langchain.agents.middleware import AgentMiddleware
+
+class TurnKind(AgentMiddleware):
+    def __init__(self, ctx):
+        super().__init__()
+        self.ctx = ctx                       # adk.context.RunContext: spec, run, telemetry, authorizer
+
+    async def awrap_model_call(self, request, handler):
+        kind = self.ctx.run.meta.get("kind", "build")
+        return await handler(request.override(system_prompt=f"{request.system_prompt}\nThis turn is a {kind}."))
+
+agent = Agent(name="product", prompt="...", middleware=[lambda ctx, main: TurnKind(ctx) if main else None])
+agent.run("hi", meta={"kind": "chat"}, plan=False)
+```
+
+Order: ADK's stack (limits, inbox, context guard, redaction, permissions, parallel cap, approvals, tool telemetry,
+self-heal) is outermost, the host's middleware innermost. A host's tools are enforced like any other: with a permission
+map, declare them in `permission_map.tools`.
+
+`adk.redaction.add_patterns(patterns)` and `add_values(values)` add a host's token shapes and exact secret values to
+every redaction, process-wide.
 
 ### `PolicyDecider`, stable
 
