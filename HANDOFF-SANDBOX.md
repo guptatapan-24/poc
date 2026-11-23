@@ -7,7 +7,10 @@ Branch `feat/sandbox`, from `feat/vc-generic` (ADK 0.2.0, 8b828c3). Not pushed. 
 
 - `b6b4f34` feat: workspace folder and sandboxed execution (code + tests)
 - `60136f1` docs: workspace and sandbox (spec, api, telemetry, changelog 0.3.0)
-- this file: the commit after those
+- `8fc0dc2` docs: HANDOFF-SANDBOX.md
+- `dfdfc71` fix(security): protected paths compared as the filesystem compares names (review finding,
+  MEDIUM: `.GIT/config`, `.git./config`, `.git /x`, `GIT~1` bypassed `protect` on Windows/macOS)
+- this update of the file: the commit after those
 
 ## POC gap -> ADK API
 
@@ -78,3 +81,20 @@ on feat/vc-generic) and hit the 90 s timeout once while another suite ran in par
 * With `RemoteFiles` (sandbox, no workspace), `grep`/`glob` run deepagents' fixed scripts as commands in the sandbox
   under the file permissions (`fs:read`), not `sandbox:exec`; they need `python3` in the image.
 * The POC itself is not migrated to the new API (read-only for this task).
+
+## Security fix dfdfc71 (protected-path aliases)
+
+* `adk.workspace.canon`: per component, trailing dots and spaces dropped and case folded on Windows and macOS;
+  `protected()` compares components in that form on both sides (globs on the canonical relative path).
+* With the workspace root known, the target's realpath (deepest existing ancestor; expands 8.3 names such as `GIT~1`)
+  is compared with each existing protected entry's realpath.
+* A `.git` component is never written, whatever `protect` says, unless `allow_git` (new `[workspace] allow_git`,
+  `WorkspaceBackend(allow_git=)`, `DockerConfig(allow_git=)`).
+* `:` in a name (alternate data streams), reserved device names (`CON`, `NUL`, `COM1`...`LPT9`, any extension) and
+  dot/space-only names are refused outright, reads included.
+* `DockerSandbox.protected_mounts` mounts each entry by its real on-disk name (`.GIT` stays `.GIT`), `.git` included
+  even with an empty `protect`.
+* Tests (Windows): `.GIT/config`, `.Git/hooks/...`, `.git./config`, `.git /x`, `.git. ./x`, `.GIT`, the real 8.3 short
+  name of `.git` (read from `dir /x`), case-insensitive `protect` entries and globs, `a.txt:evil`, `src/a.py:$DATA`,
+  `CON`, `nul.txt`, `COM1`, `LPT9.log`, `aux `, `. .`, `...`, docker mounts and writes by alias; ordinary names
+  (`.gitignore`, `.github/`, `console.py`, `README.MD`) still work. Full suite: 327 passed, 1 skipped.
