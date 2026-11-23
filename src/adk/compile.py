@@ -21,6 +21,7 @@ from .errors import ConfigError
 from .mcp import Attached
 from .middleware import stack
 from .models import resolve_model
+from .sandbox.backend import workspace_backend
 
 
 def as_tool(fn: Any) -> BaseTool:
@@ -96,7 +97,8 @@ def build_graph(ctx: RunContext, *, tools: list[BaseTool], base_dir: Path, model
     spec = ctx.spec
     main_model = model if model is not None else resolve_model(spec.model, models)
     backend, skills, memory, read_only = _backend(spec, base_dir, state_dir / "mounts" if state_dir else None)
-    prompt = spec.prompt
+    backend, sandbox_note = workspace_backend(ctx, backend, base_dir)  # spec.workspace / the agent's sandbox, if any
+    prompt = spec.prompt + ("\n\n" + sandbox_note if sandbox_note else "")
     if spec.knowledge:
         prompt += "\n\nReference documents are under /knowledge/. Read them with your file tools when they help."
     if system_note:

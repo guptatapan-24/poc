@@ -39,3 +39,4 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 timeout = 90
 asyncio_default_fixture_loop_scope = "function"
+markers = ["docker: runs one real container; skipped when no engine answers or the image is not pulled"]
