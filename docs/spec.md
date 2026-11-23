@@ -162,6 +162,22 @@ process can use two gateways. Only env var names are written here, never a key.
 | `base_url_env` | none | The env var that holds the base URL |
 | `api_key_env` | required | The env var that holds the API key |
 | `tiers` | `{}` | Tier (`high`, `mid`, `low`) to the model name on this endpoint. A tier not listed falls back to `ADK_MODEL_<TIER>` / `ADK_MODEL` |
+| `temperature` | provider default | Sampling temperature (0-2) of every model built on this endpoint; 0 for repeatable runs |
+| `timeout` | client default | Seconds one model request may take |
+| `max_retries` | 0 | The client's own retries of a failed request. ADK retries transient errors itself (`limits.model_retries`), so keep this low |
+| `options` | `{}` | Per tier or model name: `{temperature, timeout, max_retries}` overriding the three above (`[endpoint.options.high] temperature = 0.3`). A tier entry wins over a model-name entry |
+
+```toml
+[endpoint]
+api_key_env = "TEAM_GATEWAY_KEY"
+base_url_env = "TEAM_GATEWAY_URL"
+tiers = { high = "big-model", mid = "mid-model", low = "small-model" }
+temperature = 0
+timeout = 180
+
+[endpoint.options.high]
+timeout = 300
+```
 
 A model object passed in Python (`Agent(model=...)`, `models={...}`) still wins.
 

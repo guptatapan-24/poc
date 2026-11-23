@@ -56,6 +56,7 @@ def _from_endpoint(name: str, endpoint: Any) -> Any:
     if not key:
         raise ConfigError(f"This agent's endpoint needs the env var {endpoint.api_key_env} (its API key).")
     kwargs: dict[str, Any] = {"max_retries": 0, "api_key": key}
+    kwargs |= endpoint.options_for(name, model)  # temperature, timeout, max_retries: endpoint-wide, then per tier/model
     base = os.environ.get(endpoint.base_url_env) if endpoint.base_url_env else None
     if endpoint.base_url_env and not base:
         raise ConfigError(f"This agent's endpoint needs the env var {endpoint.base_url_env} (its base URL).")

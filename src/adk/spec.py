@@ -195,14 +195,37 @@ class SurfaceSpec(_Model):
                                                                            "by name.")
 
 
-class Endpoint(_Model):
+class ModelOptions(_Model):
+    """Model client settings. Unset values leave the provider's (or ADK's) default."""
+
+    temperature: float | None = Field(None, ge=0, le=2, description="Sampling temperature; 0 for repeatable runs.")
+    timeout: float | None = Field(None, gt=0, description="Seconds one model request may take.")
+    max_retries: int | None = Field(None, ge=0, description="The client's own retries of a failed request (default 0: "
+                                                            "ADK's limits.model_retries retries instead).")
+
+
+class Endpoint(ModelOptions):
     """Where this agent's models are, instead of the process-wide OPENAI_* / ANTHROPIC_* variables. Values are env var
-    names, so no secret is ever in a spec."""
+    names, so no secret is ever in a spec. `temperature`, `timeout` and `max_retries` apply to every model built here;
+    `options` overrides them per tier or model name."""
 
     provider: Literal["openai", "anthropic"] = "openai"
     base_url_env: str | None = Field(None, description="Env var holding the base URL (an OpenAI-compatible gateway).")
     api_key_env: str = Field(description="Env var holding the API key.")
     tiers: dict[str, str] = Field(default_factory=dict, description="Tier (high, mid, low) to model name here.")
+    options: dict[str, ModelOptions] = Field(default_factory=dict, description="Tier or model name to its own "
+                                                                               "temperature / timeout / max_retries.")
+
+    def options_for(self, *names: str) -> dict[str, Any]:
+        """The client settings for a model asked for by these names (the tier, then the model name): the endpoint's,
+        overridden by `options` entries of those names, the first name winning. Only set values."""
+        out = {k: v for k, v in (("temperature", self.temperature), ("timeout", self.timeout),
+                                 ("max_retries", self.max_retries)) if v is not None}
+        for name in reversed([n for n in names if n]):
+            extra = self.options.get(name)
+            if extra is not None:
+                out |= extra.model_dump(exclude_none=True)
+        return out
 
 
 class TelemetrySpec(_Model):

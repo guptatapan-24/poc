@@ -89,3 +89,37 @@ def test_a_read_only_sandbox_still_needs_sandbox_exec(make_agent, tmp_path):
     agent, model, fake = _exec_agent(make_agent, tmp_path, readonly=True, permissions=())
     agent.run("go")
     assert fake.commands == [] and "Permission denied" in _result(model)
+
+
+# ---- 18: model options on the endpoint -----------------------------------------------------------------------------
+def test_endpoint_model_options_reach_the_client(monkeypatch):
+    import pytest
+
+    from adk import ConfigError
+    from adk.models import resolve_model
+    from adk.spec import AgentSpec, Endpoint
+
+    monkeypatch.setenv("TEAM_GATEWAY_URL", "http://gateway.invalid/v1")
+    monkeypatch.setenv("TEAM_GATEWAY_KEY", "k" * 24)
+    ep = Endpoint(api_key_env="TEAM_GATEWAY_KEY", base_url_env="TEAM_GATEWAY_URL",
+                  tiers={"high": "big", "mid": "some-model", "low": "small"}, temperature=0, timeout=180, max_retries=1,
+                  options={"high": {"temperature": 0.7, "timeout": 300}, "small": {"max_retries": 3}})
+    mid = resolve_model("mid", None, ep)
+    assert (mid.temperature, mid.request_timeout, mid.max_retries) == (0, 180, 1)
+    high = resolve_model("high", None, ep)  # per tier
+    assert (high.temperature, high.request_timeout, high.max_retries) == (0.7, 300, 1)
+    low = resolve_model("low", None, ep)  # per model name
+    assert (low.temperature, low.request_timeout, low.max_retries) == (0, 180, 3)
+    plain = resolve_model("mid", None, Endpoint(api_key_env="TEAM_GATEWAY_KEY", tiers={"mid": "m"}))
+    assert plain.max_retries == 0 and plain.request_timeout is None  # unset: as in 0.3.0
+    monkeypatch.setenv("TEAM_ANTHROPIC_KEY", "a" * 24)
+    claude = resolve_model("mid", None, Endpoint(provider="anthropic", api_key_env="TEAM_ANTHROPIC_KEY",
+                                                 tiers={"mid": "some-claude"}, temperature=0, timeout=90))
+    assert claude.temperature == 0 and claude.default_request_timeout == 90
+    spec = AgentSpec.build({"name": "a", "prompt": "p", "endpoint": {
+        "api_key_env": "K", "temperature": 0, "options": {"mid": {"timeout": 60}}}})
+    assert spec.endpoint.options_for("mid") == {"temperature": 0, "timeout": 60}
+    with pytest.raises(ConfigError):
+        AgentSpec.build({"name": "a", "prompt": "p", "endpoint": {"api_key_env": "K", "temperature": 5}})
+    with pytest.raises(ConfigError):
+        AgentSpec.build({"name": "a", "prompt": "p", "endpoint": {"api_key_env": "K", "options": {"mid": {"x": 1}}}})
