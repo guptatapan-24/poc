@@ -615,7 +615,7 @@ class Runner:
             graph = build_graph(ctx, tools=tools, base_dir=agent.base_dir, model=agent.model, models=agent.models, checkpointer=saver,
                                 extra_tools=[self._goal_tool(ctx)] if offer_goal else [],
                                 system_note=self._system_note(ctx, offer_goal), state_dir=agent.state_dir,
-                                extensions=agent.middleware, workspace=agent.workspace)
+                                extensions=agent.middleware)
             state = await graph.aget_state(config)
             message_id = f"{run.id}-turn-{run.turns}"
             seen = any(getattr(m, "id", None) == message_id for m in (state.values or {}).get("messages", []))

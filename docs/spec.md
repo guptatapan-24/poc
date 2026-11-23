@@ -34,10 +34,7 @@ silently drops a limit.
 | `pricing` | `{}` | Model name to `{input, output, cache_read?, cache_write?}`, USD per million tokens |
 | `checkpoint` | SQLite in the state dir | `sqlite:///path` or `postgresql://...`. Env: `ADK_CHECKPOINT` |
 
-Files the agent writes live in its checkpointed state, not on your disk, unless you give it a tool that does otherwise
-or, in Python, a `workspace`: `Agent(..., workspace="path/to/dir")` roots the built-in file tools in that directory
-(virtual mode: no path escapes it; `/.git/` is never written; what deepagents offloads stays in state, under
-`/.adk_scratch/`).
+Files the agent writes live in its checkpointed state, not on your disk, unless you give it a tool that does otherwise.
 
 For Postgres: install `adk[postgres]`, and use a direct connection, never a transaction pooler such as PgBouncer. On
 Windows, psycopg needs a selector event loop, so run it there through `asyncio.run(..., loop_factory=asyncio.SelectorEventLoop)`.

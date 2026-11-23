@@ -30,9 +30,6 @@ class Agent:
     A product built on ADK extends it here, without forking: `middleware` (instances, or `factory(ctx, main)` called
     every turn; see `adk.middleware.extension_middleware`) and `pitfalls_from` (`fn(run) -> list[str]`, lessons added
     to the prompt). A run's `meta` carries the product's own labels to its middleware.
-
-    `workspace`: a directory on disk the built-in file tools work in (virtual mode: no path escapes it, `/.git/` is
-    never written), instead of files kept in the graph's state.
     """
 
     def __init__(self, spec: AgentSpec | dict[str, Any] | None = None, *, tools: Iterable[Any] = (), model: Any = None,
@@ -40,8 +37,7 @@ class Agent:
                  decider: PolicyDecider | None = None, sinks: Iterable[TelemetrySink] = (),
                  on_pause: Callable[[RunRecord, str], None] | None = None, state_dir: str | Path | None = None,
                  base_dir: str | Path | None = None, http: Any = None, middleware: Iterable[Any] = (),
-                 pitfalls_from: Callable[[RunRecord], Iterable[str]] | None = None,
-                 workspace: str | Path | None = None, **fields: Any) -> None:
+                 pitfalls_from: Callable[[RunRecord], Iterable[str]] | None = None, **fields: Any) -> None:
         if isinstance(spec, AgentSpec):
             if fields:
                 raise ConfigError(f"Pass either a spec or fields, not both: {', '.join(fields)}")
@@ -59,9 +55,6 @@ class Agent:
             raise ConfigError("middleware entries are AgentMiddleware instances or factory(ctx, main) callables.")
         self.pitfalls_from = pitfalls_from
         self.base_dir = Path(base_dir) if base_dir else Path.cwd()
-        self.workspace = Path(workspace).resolve() if workspace else None
-        if self.workspace is not None and not self.workspace.is_dir():
-            raise ConfigError(f"workspace directory not found: {self.workspace}")
         self.state_dir = Path(state_dir) if state_dir else Path.cwd() / ".adk" / self.spec.name
         self.extra_sinks = list(sinks)
         pmap = self.spec.permission_map

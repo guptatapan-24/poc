@@ -61,14 +61,8 @@ def _memory_copy(file: Path, target: Path) -> Path:
     return target
 
 
-#: With a workspace, what deepagents offloads (big tool results, old history) goes here, in graph state, never on disk.
-SCRATCH = "/.adk_scratch/"
-
-
-def _backend(spec: Any, base: Path, mounts: Path | None = None,
-             workspace: Path | None = None) -> tuple[Any, list[str], list[str], list[str]]:
-    """Files live in the graph's own state (checkpointed, not on disk), or, with a `workspace`, in that directory on disk
-    (virtual mode: no path escapes it; `/.git/` is never written). Skills, knowledge and memory are read-only mounts.
+def _backend(spec: Any, base: Path, mounts: Path | None = None) -> tuple[Any, list[str], list[str], list[str]]:
+    """Files live in the graph's own state (checkpointed, not on disk). Skills, knowledge and memory are read-only mounts.
 
     Skills and knowledge mount whole directories, by design. Memory entries are files: each is copied alone into its own
     directory under `mounts`, never the file's parent directory."""
@@ -92,23 +86,16 @@ def _backend(spec: Any, base: Path, mounts: Path | None = None,
         file = _resolve(path, base)
         mount(f"/memory/{i}/", _memory_copy(file, mounts / "memory" / str(i)), "memory")  # type: ignore[operator]
         memory.append(f"/memory/{i}/{file.name}")
-    if workspace is not None:
-        if not Path(workspace).is_dir():
-            raise ConfigError(f"workspace directory not found: {workspace}")
-        routes[SCRATCH] = StateBackend()
-        backend = CompositeBackend(default=FilesystemBackend(root_dir=Path(workspace), virtual_mode=True), routes=routes,
-                                   artifacts_root=SCRATCH.rstrip("/"))
-        return backend, skills, memory, [*read_only, "/.git", "/.git/**"]
     backend = CompositeBackend(default=StateBackend(), routes=routes) if routes else StateBackend()
     return backend, skills, memory, read_only
 
 
 def build_graph(ctx: RunContext, *, tools: list[BaseTool], base_dir: Path, model: Any, models: dict[str, Any] | None,
                 checkpointer: Any, extra_tools: list[BaseTool] = (), system_note: str = "",
-                state_dir: Path | None = None, extensions: list[Any] = (), workspace: Path | None = None) -> Any:
+                state_dir: Path | None = None, extensions: list[Any] = ()) -> Any:
     spec = ctx.spec
     main_model = model if model is not None else resolve_model(spec.model, models, spec.endpoint)
-    backend, skills, memory, read_only = _backend(spec, base_dir, state_dir / "mounts" if state_dir else None, workspace)
+    backend, skills, memory, read_only = _backend(spec, base_dir, state_dir / "mounts" if state_dir else None)
     prompt = spec.prompt
     if spec.knowledge:
         prompt += "\n\nReference documents are under /knowledge/. Read them with your file tools when they help."
