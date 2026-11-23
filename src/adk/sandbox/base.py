@@ -10,6 +10,7 @@ service over REST). A host may bring its own: anything with these members works.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol, runtime_checkable
 
@@ -72,6 +73,34 @@ def keep(text: str, limit: int = OUTPUT_KEEP) -> tuple[str, bool]:
         return text, False
     head = limit // 3
     return text[:head] + f"\n[... {len(text) - limit} characters cut ...]\n" + text[-(limit - head):], True
+
+
+def shape_output(text: str, *, head: int = 15, tail: int = 40, failure_lines: int = 30,
+                 failure_pattern: str | None = None, max_chars: int = 3500, line_chars: int = 300) -> str:
+    """A command's output for a model: the first `head` lines, up to `failure_lines` matching lines from the middle,
+    the last `tail` lines (a note says how many were skipped), long lines cut, then at most `max_chars` (0: no cap)."""
+    lines = text.splitlines()
+
+    def cut(ln: str) -> str:
+        return ln if not line_chars or len(ln) <= line_chars else ln[:line_chars] + "..."
+
+    if len(lines) <= head + tail:
+        if any(line_chars and len(ln) > line_chars for ln in lines):
+            out = "\n".join(map(cut, lines))
+        else:
+            out = text
+    else:
+        middle = lines[head:len(lines) - tail]
+        pattern = re.compile(failure_pattern, re.M) if failure_pattern and failure_lines else None
+        picked = [ln for ln in middle if pattern.search(ln)][:failure_lines] if pattern else []
+        skipped = len(middle) - len(picked)
+        note = f"[... {skipped} lines skipped; failure lines kept ...]" if picked else f"[... {skipped} lines skipped ...]"
+        out = "\n".join([*map(cut, lines[:head]), note, *map(cut, picked),
+                         *map(cut, lines[len(lines) - tail:] if tail else [])])
+    if max_chars and len(out) > max_chars:
+        first = max_chars // 3
+        out = out[:first] + f"\n[... {len(out) - max_chars} characters cut ...]\n" + out[len(out) - (max_chars - first):]
+    return out
 
 
 def supports_network(sandbox: Any) -> bool:

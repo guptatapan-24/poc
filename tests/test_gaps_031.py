@@ -166,3 +166,49 @@ def test_backends_name_their_working_directory(tmp_path):
     (tmp_path / "w").mkdir()
     assert DockerSandbox("adk-t", tmp_path / "w", DockerConfig(image="python:3.12-slim")).workdir == "/workspace"
     assert HttpSandbox("http://svc.invalid", "r1", "/work/r1/", key="k" * 20).workdir == "/work/r1"
+
+
+# ---- 22: execute output shaped by config ---------------------------------------------------------------------------
+def test_shape_output_keeps_head_failures_and_tail():
+    from adk.sandbox.base import shape_output
+    from adk.spec import DEFAULT_FAILURE_PATTERN
+
+    lines = [f"line {i}" for i in range(1000)]
+    lines[500] = "E   assert 6.0 == 4"
+    lines[600] = "FAILED tests/test_ops.py::test_mean"
+    out = shape_output("\n".join(lines), head=5, tail=10, failure_lines=30, failure_pattern=DEFAULT_FAILURE_PATTERN,
+                       max_chars=0, line_chars=0)
+    kept = out.splitlines()
+    assert kept[:5] == lines[:5] and kept[-10:] == lines[-10:]
+    assert "E   assert 6.0 == 4" in kept and "FAILED tests/test_ops.py::test_mean" in kept
+    assert "[... 983 lines skipped; failure lines kept ...]" in kept and len(kept) == 5 + 1 + 2 + 10
+    no_fail = shape_output("\n".join(lines), head=2, tail=2, failure_lines=0, max_chars=0)
+    assert "[... 996 lines skipped ...]" in no_fail and "assert" not in no_fail
+    assert shape_output("short\noutput\n", head=5, tail=5) == "short\noutput\n"  # small output: untouched
+    capped = shape_output("x" * 10_000, head=5, tail=5, max_chars=900, line_chars=0)
+    assert len(capped) < 1000 and "characters cut" in capped
+    assert shape_output("y" * 50, line_chars=10) == "y" * 10 + "..."
+
+
+def test_exec_output_config_shapes_what_the_model_sees(make_agent, tmp_path):
+    import pytest
+    from test_sandbox import FakeSandbox
+
+    from adk import ConfigError
+    from adk.testing import ScriptedModel, call
+
+    (tmp_path / "work").mkdir()
+    long = "\n".join(["collecting"] * 300 + ["E   assert 1 == 2"] + ["noise"] * 300 + ["1 failed in 0.1s"]) + "\n"
+    fake = FakeSandbox({"pytest": (1, long)})
+    model = ScriptedModel(script=[call("execute", "c1", command="pytest"), "done"])
+    make_agent(model=model, sandbox=fake, workspace="work", permissions=["sandbox:exec"],
+               exec_output={"head": 3, "tail": 2, "failure_lines": 5}).run("go")
+    seen = _result(model)
+    assert "E   assert 1 == 2" in seen and "1 failed in 0.1s" in seen and seen.count("collecting") == 3
+    assert "exit code 1" in seen.lower() or "exit code: 1" in seen.lower()  # the exit code is always kept
+    plain = ScriptedModel(script=[call("execute", "c1", command="pytest"), "done"])
+    make_agent(model=plain, sandbox=FakeSandbox({"pytest": (1, long)}), workspace="work",
+               permissions=["sandbox:exec"], name="plain").run("go")
+    assert _result(plain).count("collecting") == 300  # without exec_output: as in 0.3.0
+    with pytest.raises(ConfigError):
+        make_agent(exec_output={"failure_pattern": "(unclosed"})

@@ -291,6 +291,34 @@ class SandboxSpec(_Model):
         return self
 
 
+#: Lines kept from the middle of a long command output: test failures, errors, assertions, summaries.
+DEFAULT_FAILURE_PATTERN = (r"(FAIL|Error|error:|ERROR|assert|Traceback|^E\s|\u2717|\u2716|not ok|[Ee]xpected|[Rr]eceived|"
+                           r"failed|passed|passing|failing|panicked|\d+ (tests?|specs?) )")
+
+
+class ExecOutputSpec(_Model):
+    """How `execute` output is shaped before the model sees it: the head, the failure lines in between, the tail, and a
+    character cap. The exit code is always kept. Off unless set."""
+
+    head: int = Field(15, ge=0, description="First lines kept.")
+    tail: int = Field(40, ge=0, description="Last lines kept.")
+    failure_lines: int = Field(30, ge=0, description="Most lines kept from the middle that match failure_pattern. "
+                                                     "0: none.")
+    failure_pattern: str = Field(DEFAULT_FAILURE_PATTERN, description="Regular expression of a failure line.")
+    max_chars: int = Field(3500, ge=0, description="The shaped output is cut to this many characters (head and tail "
+                                                   "kept). 0: no cap.")
+    line_chars: int = Field(300, ge=0, description="Longer lines are cut to this. 0: no cap.")
+
+    @field_validator("failure_pattern")
+    @classmethod
+    def _regex(cls, value: str) -> str:
+        try:
+            re.compile(value, re.M)
+        except re.error as e:
+            raise ValueError(f"not a regular expression: {e}") from e
+        return value
+
+
 class AgentSpec(_Model):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
     prompt: str
@@ -321,6 +349,8 @@ class AgentSpec(_Model):
     workspace: WorkspaceSpec | None = Field(None, description="A folder on disk the file tools work in, instead of "
                                                                 "files kept in the run's state.")
     sandbox: SandboxSpec | None = Field(None, description="Where the agent's commands run (the `execute` tool).")
+    exec_output: ExecOutputSpec | None = Field(None, description="Shape `execute` output (head, failure lines, tail, "
+                                                                 "a character cap) before the model sees it.")
     _sandbox: Any = PrivateAttr(None)  # the Agent's live sandbox object, read when the graph is built
 
     @field_validator("workspace", mode="before")

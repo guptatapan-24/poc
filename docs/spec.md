@@ -35,6 +35,7 @@ silently drops a limit.
 | `checkpoint` | SQLite in the state dir | `sqlite:///path` or `postgresql://...`. Env: `ADK_CHECKPOINT` |
 | `workspace` | none | A folder the file tools work in. `workspace = "dir"` or a table, see below and [workspace.md](workspace.md) |
 | `sandbox` | none | Where the `execute` tool runs commands. See below and [sandbox.md](sandbox.md) |
+| `exec_output` | off | Shape `execute` output before the model sees it (head, failure lines, tail, a cap). See below |
 
 Files the agent writes live in its checkpointed state, not on your disk, unless you give it a `workspace` or a tool
 that does otherwise.
@@ -231,6 +232,23 @@ Details, the protocol and both backends: [sandbox.md](sandbox.md). The agent nee
 | `act_as_env` | none | http: the env var naming the person calls act for |
 | `remote_workspace` | http: required | The workspace folder as the service sees it |
 | `idle_seconds` | none | http: ask the service to reap it sooner when idle (60 or more) |
+
+## `[exec_output]`
+
+Off unless set: then every `execute` result is shaped before the model sees it, so a test run of 3,000 lines costs a
+few hundred tokens instead of tens of thousands. The exit code is always kept (it is added after the shaped text), and
+the `exec.*` events still carry the real output. Per role in a swarm: `Role(..., spec={"exec_output": {...}})`.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `head` | 15 | First lines kept |
+| `tail` | 40 | Last lines kept |
+| `failure_lines` | 30 | Most lines kept from the middle that match `failure_pattern` (failures, errors, assertions, summaries). 0: none |
+| `failure_pattern` | ADK's (`adk.spec.DEFAULT_FAILURE_PATTERN`) | A regular expression (multi-line mode) of a failure line |
+| `max_chars` | 3500 | The shaped text is cut to this many characters, head and tail kept. 0: no cap |
+| `line_chars` | 300 | Longer lines are cut. 0: no cap |
+
+Output with no more than `head + tail` lines is passed on as it is (only over-long lines are cut).
 
 ## Environment
 

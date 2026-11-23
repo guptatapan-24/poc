@@ -25,7 +25,7 @@ from deepagents.backends.utils import slice_read_response
 
 from .. import workspace as ws
 from ..redaction import redact_text
-from .base import SandboxError
+from .base import SandboxError, shape_output
 
 OUTPUT_EVENT_CHARS = 4000
 OUTPUT_EVERY_SECONDS = 1.0
@@ -85,10 +85,15 @@ class _Executes:
     def _timeout(self, timeout: int | None) -> int:
         return max(1, min(int(timeout) if timeout else self.default_timeout, self.max_timeout))
 
-    @staticmethod
-    def _response(result: Any) -> ExecuteResponse:
-        output = result.output + (f"\n[timed out after {result.seconds:.0f} s]" if result.timed_out else "")
-        return ExecuteResponse(output=output, exit_code=result.code, truncated=bool(result.truncated))
+    def _response(self, result: Any) -> ExecuteResponse:
+        output, truncated = result.output, bool(result.truncated)
+        shape = getattr(getattr(self.ctx, "spec", None), "exec_output", None)
+        if shape is not None:  # `exec_output`: head, failure lines, tail, a cap; the exit code is added after it
+            shaped = shape_output(output, **shape.model_dump())
+            truncated = truncated or shaped != output
+            output = shaped
+        output += f"\n[timed out after {result.seconds:.0f} s]" if result.timed_out else ""
+        return ExecuteResponse(output=output, exit_code=result.code, truncated=truncated)
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         try:
