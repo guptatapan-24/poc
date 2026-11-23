@@ -31,8 +31,11 @@ silently drops a limit.
 | `permission_map` | none | `{roles, tools, allowances}`. See [auth.md](auth.md) |
 | `pricing` | `{}` | Model name to `{input, output, cache_read?, cache_write?}`, USD per million tokens |
 | `checkpoint` | SQLite in the state dir | `sqlite:///path` or `postgresql://...`. Env: `ADK_CHECKPOINT` |
+| `workspace` | none | A folder the file tools work in. `workspace = "dir"` or a table, see below and [workspace.md](workspace.md) |
+| `sandbox` | none | Where the `execute` tool runs commands. See below and [sandbox.md](sandbox.md) |
 
-Files the agent writes live in its checkpointed state, not on your disk, unless you give it a tool that does otherwise.
+Files the agent writes live in its checkpointed state, not on your disk, unless you give it a `workspace` or a tool
+that does otherwise.
 
 For Postgres: install `adk[postgres]`, and use a direct connection, never a transaction pooler such as PgBouncer. On
 Windows, psycopg needs a selector event loop, so run it there through `asyncio.run(..., loop_factory=asyncio.SelectorEventLoop)`.
@@ -144,6 +147,40 @@ the sources send. A callable that raises is reported as `pitfalls.failed` and th
 | `capture` | `"preview"` | `metadata`: no previews. `preview`: redacted tool previews. `full`: also prompts, and only if the agent holds `telemetry:capture_full` |
 | `jsonl` | none | Appends every event to this file |
 | `otel` | `true` | Emits spans. A no-op unless the host configures an OTel SDK |
+
+## `[workspace]`
+
+`workspace = "dir"` is short for `[workspace] path = "dir"`. Details: [workspace.md](workspace.md).
+
+| Field | Default | Meaning |
+|---|---|---|
+| `path` | required | The folder, relative to the agent file's folder. It must exist and not be a link |
+| `read_only` | `false` | Nothing in it is ever written, by the file tools or a sandbox |
+| `protect` | `[".git"]` | Paths or globs never written. A docker sandbox mounts existing ones read-only |
+| `max_file_bytes` | 2000000 | Larger files are neither read nor written |
+
+## `[sandbox]`
+
+Details, the protocol and both backends: [sandbox.md](sandbox.md). The agent needs `sandbox:exec` to run commands;
+`sandbox_network` needs `net:allow` and always a person's yes.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `backend` | required | `docker` (a local container; needs `workspace`) or `http` (a central sandbox service) |
+| `image` | docker: required | Pulled if missing, never built |
+| `name` | `adk-<name>` | The container name (docker) or the ref (http) |
+| `network` | `false` | docker: start with network |
+| `read_only` | `false` | The sandbox cannot write its workspace |
+| `timeout` | 600 | Seconds a command runs when it does not say |
+| `max_timeout` | 1800 | The longest a command may ask for |
+| `memory`, `cpus`, `pids` | `1g`, `1`, 256 | docker caps |
+| `max_containers` | 3 | docker: ADK sandboxes on this machine; above it a new one is refused |
+| `user`, `env`, `volumes`, `pull` | none, `{}`, `{}`, `true` | docker: run as, plain env (no secrets), named volume to path inside, pull a missing image |
+| `url` / `url_env` | http: one required | The service's base URL, or the env var holding it |
+| `key_env` | http: required | The env var holding the client key |
+| `act_as_env` | none | http: the env var naming the person calls act for |
+| `remote_workspace` | http: required | The workspace folder as the service sees it |
+| `idle_seconds` | none | http: ask the service to reap it sooner when idle (60 or more) |
 
 ## Environment
 
