@@ -61,6 +61,7 @@ class Runner:
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.traces: dict[str, _TraceLink] = {}
         self.run_sinks: dict[str, list[Any]] = {}
+        self.run_middleware: dict[str, list[Any]] = {}
         self.kill_file = agent.state_dir / "killed"
         self.kill_reason: str | None = self.kill_file.read_text(encoding="utf-8") if self.kill_file.exists() else None
 
@@ -69,13 +70,15 @@ class Runner:
                     trigger: str = "manual", wait_first: bool = False, run_id: str | None = None,
                     brief: str | None = None, plan: bool | None = None, meta: dict[str, Any] | None = None,
                     trace: Trace | None = None, trace_step: str | None = None, trace_role: str | None = None,
-                    sinks: Any = (), secrets: Any = ()) -> RunRecord:
+                    sinks: Any = (), secrets: Any = (), deny: Any = (), middleware: Any = ()) -> RunRecord:
         """`plan` overrides `plan.enabled` for this run; `brief` is background for the plan and the work; `meta` is the
         host's own labels (e.g. what kind of turn this is), read by its middleware through `ctx.run.meta`.
 
         `trace`: record this run into the host's trace, under `trace_step` (else under a new `assign` step), with
         `trace_role` as the role; without one the run keeps a trace of its own (`Agent.trace(run_id)`). `sinks`:
-        telemetry sinks for this run only. `secrets`: values to mask from now on (see `adk.redaction.add_values`)."""
+        telemetry sinks for this run only. `secrets`: values to mask from now on (see `adk.redaction.add_values`).
+        `deny`: tool names or permissions refused for this run only. `middleware`: extension middleware for this run
+        only, after the agent's own (see `Agent(middleware=...)`)."""
         if secrets:
             redaction.add_values(secrets)
         if self.kill_reason:
@@ -85,7 +88,8 @@ class Runner:
             raise ConfigError(f'Auth mode "{spec.auth.mode}" needs a holder: add [holder] id = "..." to the spec, or a holder claim to the token.')
         run = RunRecord(agent=spec.name, input=text, trigger=trigger, principal=principal,
                         continuous=spec.trigger.continuous if continuous is None else continuous,
-                        planning=spec.plan.enabled if plan is None else plan, brief=brief, meta=dict(meta or {}))
+                        planning=spec.plan.enabled if plan is None else plan, brief=brief, meta=dict(meta or {}),
+                        deny=[str(d) for d in deny or ()])
         if run_id:  # the host's own name for this run: started again elsewhere, it finds its own turns in the checkpoint
             run.id = run_id
         run.thread_id = thread_id or run.id
@@ -105,6 +109,8 @@ class Runner:
         self.store.claim_thread(run.thread_id, owner)
         self.store.save(run)
         self.run_sinks[run.id] = list(sinks or ())
+        if middleware:
+            self.run_middleware[run.id] = list(middleware)
         self._link_trace(run, text, trace, trace_step, trace_role)
         ctx = self._context(run)
         ctx.telemetry.emit("run.start", trigger=trigger, continuous=run.continuous, thread_id=run.thread_id,
@@ -308,6 +314,7 @@ class Runner:
                            tokens_out=run.tokens_out, spend_usd=round(run.spend_usd, 6), active_seconds=round(run.active_seconds, 3))
         self._trace_end(run, status, reason)
         self.run_sinks.pop(run.id, None)
+        self.run_middleware.pop(run.id, None)
         self.contexts.pop(run.id, None)
 
     def _pause(self, ctx: RunContext, reason: str) -> None:
@@ -612,10 +619,11 @@ class Runner:
         offer_goal = run.continuous and not (agent.spec.trigger.every or agent.spec.trigger.cron)
         config = {"configurable": {"thread_id": run.graph_thread or run.thread_id}, "callbacks": [ModelCallRecorder(ctx)]}
         async with open_checkpointer(agent.spec.checkpoint, agent.state_dir) as saver:
+            ctx.denied_hooks = []  # the extensions built for this turn register theirs again
             graph = build_graph(ctx, tools=tools, base_dir=agent.base_dir, model=agent.model, models=agent.models, checkpointer=saver,
                                 extra_tools=[self._goal_tool(ctx)] if offer_goal else [],
                                 system_note=self._system_note(ctx, offer_goal), state_dir=agent.state_dir,
-                                extensions=agent.middleware)
+                                extensions=[*agent.middleware, *self.run_middleware.get(run.id, ())])
             state = await graph.aget_state(config)
             message_id = f"{run.id}-turn-{run.turns}"
             seen = any(getattr(m, "id", None) == message_id for m in (state.values or {}).get("messages", []))

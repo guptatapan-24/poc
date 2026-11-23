@@ -45,6 +45,8 @@ Construction raises `ConfigError` with a plain message if the spec is invalid, o
 |---|---|
 | `run(text, *, user=None, thread_id=None, continuous=None, brief=None, plan=None, meta=None) -> RunRecord` | Blocks until the run ends or needs someone. `plan` overrides `plan.enabled` for this run, `brief` is background for the plan and the work, `meta` the host's labels. |
 | `arun(...)` | The same, from async code. Use this inside an event loop. |
+| run options (both) | `trace=`, `trace_step=`, `trace_role=`: record into a host's `adk.trace.Trace` ([trace.md](trace.md)). `sinks=[...]`, `middleware=[...]`: telemetry sinks and extension middleware for this run only, so one agent object serves many runs. `secrets=[...]`: values masked everywhere from now on. `deny=[...]`: tool names or permission patterns refused for this run only; it narrows, never widens |
+| `trace(run_id)` | The run's own trace (`adk.trace.Trace`), or `None` when it recorded into a host's trace. Saved at `<state_dir>/runs/<id>.trace.json` |
 | `approve(run_id, approval_id, decision="approve", *, by=None, note=None, plan=None)`, `aapprove` | Answers an approval and continues. A tool call: `approve`, `always` (no more questions for that tool on that thread) or `reject`. The plan (`approval_id="plan"`): `approve` (`plan` = edited steps), `revise` (`note` = the change) or `reject`. |
 | `resume(run_id, *, user=None)`, `aresume` | From a pause or a crash, from the checkpoint. A token for the same person renews their proof. |
 | `cancel(run_id)` | Stops one run. |

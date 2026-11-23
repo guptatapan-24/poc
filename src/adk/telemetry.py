@@ -191,15 +191,12 @@ def usage_of(message: Any, llm_output: dict[str, Any] | None = None) -> dict[str
             "cache_read_tokens": cached, "cache_write_tokens": int(details.get("cache_creation") or 0)}
 
 
-def context_breakdown(messages: list[BaseMessage], tools: Any) -> dict[str, Any]:
-    """Where the prompt's size goes, from what is really sent. An estimate: the provider only reports totals."""
-    system = "".join(text_of(m.content) for m in messages if isinstance(m, SystemMessage))
-    skills = sum(len(m.group(0)) for m in _SKILLS.finditer(system))
-    memory = sum(len(m.group(0)) for m in _MEMORY.finditer(system))
-    rest = sum(len(text_of(m.content)) + len(str(getattr(m, "tool_calls", "") or "")) for m in messages
-               if not isinstance(m, SystemMessage))
-    sizes = {"system_prompt": max(0, len(system) - skills - memory), "skills": skills, "memory": memory,
-             "tool_schemas": len(json.dumps(tools, default=str)) if tools else 0, "messages": rest}
+def context_breakdown(messages: list[BaseMessage], tools: Any, parts: dict[str, int] | None = None) -> dict[str, Any]:
+    """Where the prompt's size goes, from what is really sent. An estimate: the provider only reports totals.
+    `parts`: `prompt_parts` of the same prompt, when already counted (one pass instead of two)."""
+    p = parts if parts is not None else prompt_parts(messages, tools)
+    sizes = {"system_prompt": p["system"], "skills": p["skills"], "memory": p["memory"], "tool_schemas": p["tools"],
+             "messages": p["task"] + p["context"] + p["history"] + p["tool_outputs"]}
     return {"estimated": True, "method": f"chars/{CHARS_PER_TOKEN}",
             "tokens": {k: v // CHARS_PER_TOKEN for k, v in sizes.items()}}
 
@@ -226,13 +223,13 @@ class ModelCallRecorder(BaseCallbackHandler):
         self.calls[run_id] = {
             "started": time.time(), "agent": meta.get("lc_agent_name") or self.ctx.spec.name, "summarizing": summarizing,
             "purpose": meta.get("adk_purpose") or ("summarization" if summarizing else "agent"),
-            "context": context_breakdown(batch, params.get("tools")), "count": len(batch),
-            "parts": prompt_parts(batch, params.get("tools")),
+            "count": len(batch), "parts": prompt_parts(batch, params.get("tools")),
             "offered": [t.get("function", {}).get("name") or t.get("name") for t in params.get("tools") or []
                         if isinstance(t, dict)],
             "prompt": [{"role": m.type, "content": text_of(m.content)} for m in batch] if self.ctx.capture == "full" else None,
             "delta": "",
         }
+        self.calls[run_id]["context"] = context_breakdown(batch, None, self.calls[run_id]["parts"])
         if summarizing:
             self.ctx.telemetry.emit("compaction", self.calls[run_id]["agent"], messages=len(batch))
 

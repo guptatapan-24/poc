@@ -28,17 +28,19 @@ secret-looking environment variables. Full prompts are off by default.
 | `run.config_error` | `detail` |
 | `turn.start`, `turn.end` | `turn, resumed`; `turn, steps, spend_usd` |
 | `turn.failed` | `kind, detail, failures` |
-| `model.call` | `model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, latency_ms, status, messages, purpose, context`. On failure: `status, error, latency_ms, context`. With full capture: `prompt, completion` |
+| `model.call` | `model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, latency_ms, status, messages, purpose, context, parts`. On failure: `status, error, latency_ms, context`. With full capture: `prompt, completion`. `parts`: input tokens by part (system, skills, memory, tools, task, context, history, tool_outputs), scaled to the real input. A cache hit is read from the usage details, else from the raw usage of OpenAI-compatible providers |
+| `model.text` | `delta, text, chars, purpose`: what the model said. `delta: true` pieces while a streaming provider streams, then `delta: false` with the whole reply. `text` only with capture `full` or `telemetry.model_text = true` (cut at 4,000 characters) |
 | `model.retry` | `attempt, delay_s, error` |
 | `tool.start` | `tool, call_id, args_preview`: before the call runs |
 | `tool.call` | `tool, call_id, source, status, duration_ms, size_chars, args_preview, output_preview`. With full capture also `output` (up to 40,000 characters) |
+| `tool.denied` | `tool, call_id, reason, args_preview`: a call that never ran: refused by permissions (`agent_lacks:...`, `run_denied:...`), by `[surface]` (`not_offered`, `not_writable`) or by a person (`rejected by a person`). Extension middleware with a method `on_tool_denied(ctx, tool, args, reason)` is called too |
 | `todo` | `count, items` (`text, status`; no items with `metadata` capture): the agent wrote its todo list |
 | `task.capped` | `call_id, cap`: a sub-agent task over `limits.max_parallel_tasks` was not started |
 | `subagent.start`, `subagent.end` | `subagent, call_id`; also `status, size_chars` |
 | `mcp.attach` | `server, ok, tools, error` |
 | `compaction` | `messages`. The summarizer's own call is a `model.call` with `purpose: "summarization"` |
 | `context.trim` | `tokens_before, tokens_saved, stubbed` |
-| `approval.requested`, `approval.answered` | `id, tool, permissions, args_preview`; `tool, call_id, decision, by`. The plan's approval has `tool: "plan"` |
+| `approval.requested`, `approval.answered` | `id, tool, permissions, args_preview` (the run record's approval also holds `args`: the full arguments, redacted, long strings cut at 20,000 characters); `tool, call_id, decision, by`. The plan's approval has `tool: "plan"` |
 | `approval.remembered` | `tool, call_id`: a person had answered `always` for this tool on this thread |
 | `plan.proposed`, `plan.approved` | `steps, source, revisions` (and `by` when approved); `title, plan, risks` unless capture is `metadata` |
 | `plan.skipped`, `plan.failed`, `plan.revise_failed` | `reason`; `error`; nothing |

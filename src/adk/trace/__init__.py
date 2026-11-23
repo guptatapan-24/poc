@@ -90,6 +90,7 @@ class Trace:
         self.status = "running"
         self.summary: dict[str, Any] = {}
         self.steps: list[Step] = []
+        self._index: dict[str, Step] = {}
         self._lock = threading.RLock()
         self._n = 0
         self.root = self.open("task", role, title, data={"request": request} if request else None)
@@ -105,10 +106,12 @@ class Trace:
             sid = f"s{self._n}"
             if parent is None and self.steps:
                 parent = self.steps[0].id
-            elif parent is not None and not any(s.id == parent for s in self.steps):
+            elif parent is not None and parent not in self._index:
                 raise KeyError(f"no step {parent!r} in this trace")
-            self.steps.append(Step(sid, parent, str(role), kind, clean(title, TITLE_CHARS), start or time.time(),
-                                   agent=agent, group=group, data=clean(data or {})))
+            step = Step(sid, parent, str(role), kind, clean(title, TITLE_CHARS), start or time.time(), agent=agent,
+                        group=group, data=clean(data or {}))
+            self.steps.append(step)
+            self._index[sid] = step
             return sid
 
     def close(self, sid: str, *, status: str = "ok", end: float | None = None, tokens: dict[str, int] | None = None,
@@ -143,10 +146,10 @@ class Trace:
 
     def get(self, sid: str) -> Step:
         with self._lock:
-            for step in self.steps:
-                if step.id == sid:
-                    return step
-        raise KeyError(sid)
+            step = self._index.get(sid)
+        if step is None:
+            raise KeyError(sid)
+        return step
 
     def children(self, sid: str) -> list[Step]:
         with self._lock:
@@ -225,6 +228,7 @@ class Trace:
             raw.setdefault("tokens", {"in": 0, "out": 0, "cached": 0})
             raw.setdefault("data", {})
             trace.steps.append(Step(**{k: raw.get(k) for k in Step.__dataclass_fields__ if k in raw}))
+        trace._index = {s.id: s for s in trace.steps}
         trace._n = max((int(s.id[1:]) for s in trace.steps if s.id[1:].isdigit()), default=0)
         trace.root = trace.steps[0].id if trace.steps else trace.open("task", "person", "Task started")
         status = data.get("status")

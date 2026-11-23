@@ -85,6 +85,8 @@ class RunRecord(BaseModel):
     brief: str | None = Field(None, description="Background for the plan and the work, e.g. what exists already.")
     meta: dict[str, Any] = Field(default_factory=dict, description="The host's own labels for this run, for its "
                                                                      "middleware and tools. Not used by ADK.")
+    deny: list[str] = Field(default_factory=list, description="Tool names or permissions refused for this run only "
+                                                              "(narrows the agent, never widens it).")
     graph_thread: str | None = Field(None, description="The checkpoint thread when it is not thread_id (fresh context).")
     created_at: float = Field(default_factory=time.time)
     updated_at: float = Field(default_factory=time.time)
@@ -117,6 +119,7 @@ class RunContext:
     trace: Any = None               # adk.trace.Trace this run records into, if any
     trace_step: str | None = None   # the step model and tool steps of this run go under
     trace_role: str | None = None   # the role shown on them (default: the agent's name)
+    denied_hooks: list[Any] = field(default_factory=list)  # extension middleware's on_tool_denied
 
     def __post_init__(self) -> None:
         self.capture = self.spec.telemetry.capture

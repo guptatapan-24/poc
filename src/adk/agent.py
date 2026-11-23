@@ -87,7 +87,7 @@ class Agent:
         `user`: a bearer token (the human on whose behalf this runs; none means autonomous). With auth "none", an
         `Identity` is accepted too, for development. `plan` overrides `plan.enabled` for this run, `brief` is background
         for the plan and the work, `meta` the host's own labels. In async code use `await agent.arun(...)`.
-        `options` are those of `arun`: trace, trace_step, trace_role, sinks, secrets.
+        `options` are those of `arun`: trace, trace_step, trace_role, sinks, secrets, deny, middleware.
         """
         return asyncio.run(self.arun(text, user=user, thread_id=thread_id, continuous=continuous, brief=brief, plan=plan,
                                      meta=meta, **options))
@@ -127,13 +127,16 @@ class Agent:
                    run_id: str | None = None, brief: str | None = None, plan: bool | None = None,
                    meta: dict[str, Any] | None = None, trace: Any = None, trace_step: str | None = None,
                    trace_role: str | None = None, sinks: Iterable[TelemetrySink] = (),
-                   secrets: Iterable[str] = ()) -> RunRecord:
+                   secrets: Iterable[str] = (), deny: Iterable[str] = (), middleware: Iterable[Any] = ()) -> RunRecord:
         """See `run`. `trace` (an `adk.trace.Trace`): record into the host's trace, under `trace_step` (else a new
         `assign` step) as `trace_role`; without one the run keeps its own (`agent.trace(run_id)`). `sinks`: telemetry
-        sinks for this run only. `secrets`: values masked everywhere from now on (redaction, process-wide)."""
+        sinks for this run only. `secrets`: values masked everywhere from now on (redaction, process-wide). `deny`:
+        tool names or permissions refused for this run only (narrows, never widens). `middleware`: extension middleware
+        for this run only."""
         run = await self.runner.start(text, await self.principal_for(user), thread_id=thread_id, continuous=continuous,
                                       run_id=run_id, brief=brief, plan=plan, meta=meta, trace=trace,
-                                      trace_step=trace_step, trace_role=trace_role, sinks=sinks, secrets=secrets)
+                                      trace_step=trace_step, trace_role=trace_role, sinks=sinks, secrets=secrets,
+                                      deny=deny, middleware=middleware)
         return await self.runner.wait(run.id)
 
     async def aapprove(self, run_id: str, approval_id: str, decision: str = "approve", *, by: str | None = None, note: str | None = None,

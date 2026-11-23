@@ -19,7 +19,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command, interrupt
 
-from .authz import INTERNAL_TOOLS, declared_approval, normalize
+from .authz import INTERNAL_TOOLS, Decision, declared_approval, normalize
 from .context import RunContext
 from .errors import LimitExceeded, RunPaused, RunStopped
 from .redaction import redact_text
@@ -177,8 +177,17 @@ class ContextGuard(AgentMiddleware):
         return {"messages": stubbed}
 
 
-def trace_refusal(ctx: RunContext, tool: str, args: dict[str, Any], reason: str) -> None:
-    """A tool call that never ran (refused, not offered, a person said no) as a `denied` step of the run's trace."""
+def trace_refusal(ctx: RunContext, tool: str, args: dict[str, Any], reason: str, call_id: Any = None) -> None:
+    """A tool call that never ran (refused by permissions or `[surface]`, a person said no): a `tool.denied` event, a
+    `denied` step of the run's trace, and `on_tool_denied(ctx, tool, args, reason)` on every extension middleware that
+    has it (refusals happen outside the extensions, so they would never see the call otherwise)."""
+    ctx.telemetry.emit("tool.denied", tool=tool, call_id=call_id, reason=reason,
+                       **({"args_preview": preview(args)} if ctx.capture != "metadata" else {}))
+    for hook in ctx.denied_hooks:
+        try:
+            hook(ctx, tool, args, reason)
+        except Exception:  # noqa: BLE001 - a product's hook must not break a run
+            log.exception("on_tool_denied hook failed")
     if ctx.trace is None:
         return
     try:
@@ -255,7 +264,7 @@ class ToolSurface(AgentMiddleware):
     def refuse(self, call: dict[str, Any], name: str, why: str, message: str) -> ToolMessage:
         args = dict(call.get("args") or {})
         self.ctx.telemetry.emit("tool.call", tool=name, call_id=call.get("id"), status="denied", reason=why)
-        trace_refusal(self.ctx, name, args, why)
+        trace_refusal(self.ctx, name, args, why, call.get("id"))
         return ToolMessage(content=message, tool_call_id=str(call.get("id") or ""), name=name, status="error")
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
@@ -299,6 +308,9 @@ class Authz(AgentMiddleware):
         call = request.tool_call
         name = str(call.get("name") or "?")
         decision, permissions = await ctx.authorizer.check_tool(ctx.run.principal, name)
+        narrowed = run_denied(ctx, name, permissions) if decision.allow else None
+        if narrowed:
+            decision = Decision(allow=False, reason=f"run_denied:{narrowed}", subject="run")
         ctx.telemetry.emit("authz", allow=decision.allow, reason=decision.reason, subject=decision.subject,
                            permission=permissions, tool=name, human=_id(ctx, "human"), holder=_id(ctx, "holder"))
         if decision.pause:
@@ -306,10 +318,19 @@ class Authz(AgentMiddleware):
         if decision.allow:
             return await handler(request)
         ctx.telemetry.emit("tool.call", tool=name, call_id=call.get("id"), status="denied", reason=decision.reason)
-        trace_refusal(ctx, name, dict(call.get("args") or {}), decision.reason)
+        trace_refusal(ctx, name, dict(call.get("args") or {}), decision.reason, call.get("id"))
         return ToolMessage(content=f"Permission denied for `{name}` ({decision.reason}). Do not try to work around it; "
                                    "tell the person what you could not do.",
                            tool_call_id=str(call.get("id") or ""), name=name, status="error")
+
+
+def run_denied(ctx: RunContext, tool: str, permissions: list[str]) -> str | None:
+    """The run's own `deny` entry (`run(..., deny=[...])`) that matches this tool's name or one of the permissions it
+    needs. It only narrows: it can refuse what the agent may do, never allow what it may not."""
+    for pattern in ctx.run.deny:
+        if fnmatch.fnmatchcase(tool, pattern) or any(fnmatch.fnmatchcase(p, normalize(pattern)) for p in permissions):
+            return pattern
+    return None
 
 
 def _id(ctx: RunContext, party: str) -> str | None:
@@ -361,7 +382,8 @@ class Approvals(AgentMiddleware):
         if decision in ("approve", "always"):
             return await handler(request)
         note = (answer or {}).get("note") if isinstance(answer, dict) else None
-        trace_refusal(self.ctx, name, dict(call.get("args") or {}), f"rejected by a person{': ' + note if note else ''}")
+        trace_refusal(self.ctx, name, dict(call.get("args") or {}), f"rejected by a person{': ' + note if note else ''}",
+                      call.get("id"))
         return ToolMessage(content=f"A person said no: `{name}` was not run." + (f" They said: {note}" if note else "")
                            + " Carry on without it.", tool_call_id=str(call.get("id") or ""), name=name, status="error")
 
@@ -575,4 +597,8 @@ def extension_middleware(ctx: RunContext, extensions: Iterable[Any], *, main: bo
         else:
             raise TypeError(f"middleware entries are AgentMiddleware or factory(ctx, main), not {type(item).__name__}")
         out += [m for m in (made if isinstance(made, (list, tuple)) else [made]) if m is not None]
+    for m in out:
+        hook = getattr(m, "on_tool_denied", None)
+        if callable(hook) and hook not in ctx.denied_hooks:
+            ctx.denied_hooks.append(hook)
     return out

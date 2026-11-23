@@ -180,6 +180,7 @@ def test_three_stalls_pause_and_call_the_hook(make_agent, recorder):
     assert hook == [(run.id, "no_progress")] and len(recorder.of("stall")) == 3
 
 
+@pytest.mark.timeout(180)  # thousands of model calls by design: ~65 s alone on 0.2.0, close to the 90 s default
 def test_an_alive_agent_repeating_itself_is_not_progress(make_agent, recorder):
     """Liveness alone would never catch this: model and tool keep answering, always the same."""
     @tool

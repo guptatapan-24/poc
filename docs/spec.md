@@ -145,6 +145,8 @@ A lean agent: a role in a team should cost only what it uses. The defaults chang
 | `descriptions` | `{}` | Shorter descriptions for offered tools, by name |
 
 `[surface]` narrows; it never grants. Permissions, `deny`, approvals and redaction still apply to every call.
+Built-in tool names stay reserved: to use your own `grep`, take the built-in away (leave it out of `offered`) and give
+yours another name.
 
 ## `[endpoint]`
 
