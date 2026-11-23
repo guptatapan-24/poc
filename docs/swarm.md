@@ -52,6 +52,21 @@ limits, spec, middleware, sandbox, agent_options)`:
 - `spec`: any other `AgentSpec` field (limits, skills, endpoint, exec_output...). `Swarm(agent_options={...})` adds
   `Agent(...)` keywords for every role; `Role(agent_options={...})` for that role only (it wins).
 
+## Who gets the context
+
+`context=find_context` (sync or async, `request -> str`) is the product's context pack (found files, a repository
+map). It goes inside `<context>` tags into the first message of the roles that need it; nobody else pays for it:
+
+| Setting | Effect |
+|---|---|
+| default | the worker (round 1), the researchers, and the reviewer in `review` mode. Not the coordinator, and not the edit verifiers (they get the diff and the checks) |
+| `context_roles=["coordinator", "worker", ...]` | exactly these slots (`[]`: nobody). In `edit` mode a listed `tester` / `reviewer` gets it too |
+| `plan_context=fn` | `fn(request, context) -> str`, sync or async: what the coordinator gets instead, e.g. a short list of places. Used only when the coordinator is not in `context_roles`. A failing callback is a trace step, not a failed run |
+
+Without either, the coordinator gets only the `brief` of `arun(..., brief=...)`. (0.3.0 gave the coordinator the whole
+context; `context_roles=["coordinator", "worker", "researcher", "reviewer"]` gives it back, with the one difference
+that a listed reviewer gets the context in `edit` mode too.)
+
 ## One sandbox, a view per role
 
 `Swarm(..., sandbox=team_sandbox)` gives the team one sandbox (any `adk.sandbox` backend), and each role its own view

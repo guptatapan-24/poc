@@ -118,7 +118,9 @@ class Swarm:
     """`Swarm(roles={"coordinator": Role(...), "worker": Role(...), "tester": Role(...), "reviewer": Role(...)},
     checks=run_tests, diff=current_diff)`, then `await swarm.arun("the task")`.
 
-    Callbacks (sync or async): `context(request) -> str` (put into the plan and the worker's first message), `checks(
+    Callbacks (sync or async): `context(request) -> str` (put into the first message of the roles in `context_roles`;
+    default: the worker, the researchers, and the reviewer in review mode, not the coordinator), `plan_context(request,
+    context) -> str` (what the coordinator gets instead, e.g. a short summary; default: only the `brief`), `checks(
     round, files) -> CheckResult | None`, `diff() -> str`, `files() -> list[str]`. Missing roles are skipped: without a
     coordinator there is no plan step; without verifiers only the checks decide; with neither, an edit is never
     reported done.
@@ -130,7 +132,8 @@ class Swarm:
                  files: Callable[..., Any] | None = None, max_rounds: int = 3, max_parallel: int = 2,
                  parallel_edits: bool = False, sinks: Iterable[Any] = (), permission_map: Any = None,
                  decider: Any = None, name: str = "swarm", labels: dict[str, Any] | None = None,
-                 agent_options: dict[str, Any] | None = None, sandbox: Any = None) -> None:
+                 agent_options: dict[str, Any] | None = None, sandbox: Any = None,
+                 context_roles: Iterable[str] | None = None, plan_context: Callable[..., Any] | None = None) -> None:
         unknown = sorted(set(roles) - set(SLOTS))
         if unknown:
             raise ValueError(f"unknown role slots {unknown}: use {', '.join(SLOTS)}")
@@ -142,6 +145,14 @@ class Swarm:
                 if role.sandbox != "none" and sandbox is None:
                     raise ValueError(f"role {slot}: sandbox {role.sandbox!r} is a view of the team's sandbox: pass "
                                      "Swarm(sandbox=...)")
+        if context_roles is not None:
+            context_roles = list(context_roles)
+            bad = sorted(set(context_roles) - set(SLOTS))
+            if bad:
+                raise ValueError(f"context_roles {bad}: use {', '.join(SLOTS)}")
+        self.context_roles = context_roles  # None: the default (not the coordinator, not the edit verifiers)
+        self.plan_context = plan_context
+        self._brief = ""
         self.sandbox = sandbox  # the team's one sandbox; each role gets its own view of it (Role.sandbox)
         self._views = views(sandbox) if sandbox is not None else None
         if max_rounds < 1 or max_parallel < 1:
@@ -159,6 +170,13 @@ class Swarm:
         self.labels = dict(labels or {})
         self._agents: dict[str, Agent] = {}
         self.trace: Trace | None = None
+
+    def gets_context(self, slot: str, mode: str) -> bool:
+        """Does this slot get the product's context in this mode? `context_roles`, or by default the worker, the
+        researchers and (review mode) the reviewer: not the coordinator, and not the edit verifiers, who get the diff."""
+        if self.context_roles is not None:
+            return slot in self.context_roles
+        return slot in ("worker", "researcher") or (slot == "reviewer" and mode == "review")
 
     # ---- the team -------------------------------------------------------------------------------------------
     def role_name(self, slot: str) -> str:
@@ -268,6 +286,7 @@ class Swarm:
         return result
 
     async def _context(self, request: str, brief: str | None) -> str:
+        self._brief = brief or ""
         if self.context is None:
             return brief or ""
         tr = self.trace
@@ -285,7 +304,8 @@ class Swarm:
                     secrets: list[str]) -> tuple[list[str], list[str]]:
         if "coordinator" not in self.roles:
             return [], []
-        msg = (f"Request ({mode}): {request}\n" + (f"Context:\n{context}\n" if context else "")
+        given = await self._plan_context(request, mode, context)
+        msg = (f"Request ({mode}): {request}\n" + (f"Context:\n{given}\n" if given else "")
                + "Write the plan for the team: 2-5 numbered lines.")
         _, out, _ = await self.assign("coordinator", msg, title="Plan", user=user, secrets=secrets)
         steps = [re.sub(r"^\s*\d+[.)]\s*", "", ln).strip() for ln in out.splitlines() if re.match(r"^\s*\d+[.)]", ln)]
@@ -297,6 +317,20 @@ class Swarm:
         assert self.trace is not None
         self.trace.add("plan", self.role_name("coordinator"), "Plan", data={"steps": steps[:8], "parallel": parallel})
         return steps[:8], parallel
+
+    async def _plan_context(self, request: str, mode: str, context: str) -> str:
+        """What the coordinator is told: the whole context only when it is in `context_roles`; else `plan_context`'s
+        answer (a failing callback falls back to the brief), else the brief alone."""
+        if self.gets_context("coordinator", mode):
+            return context
+        if self.plan_context is not None:
+            try:
+                return str(await _maybe(self.plan_context, request, context) or "")
+            except Exception as e:  # noqa: BLE001 - a missing summary is not fatal
+                assert self.trace is not None
+                self.trace.add("context", "coordinator", "plan_context failed", status="error",
+                               data={"error": f"{type(e).__name__}: {e}"[:500]})
+        return self._brief
 
     def _accept(self, slot: str) -> str:
         role = self.roles[slot]
@@ -345,7 +379,8 @@ class Swarm:
         for rnd in range(1, self.max_rounds + 1):
             if rnd == 1:
                 msg = (f"Task: {request}\n" + (f"Plan:\n{plan_text}\n" if plan_text else "")
-                       + (f"<context>\n{context}\n</context>\n" if context else "") + "Do it now.")
+                       + (f"<context>\n{context}\n</context>\n" if context and self.gets_context("worker", "edit")
+                          else "") + "Do it now.")
             else:
                 msg = (f"Task: {request}\nYour change did not pass yet. Fix ONLY these findings, nothing else:\n"
                        f"{findings}\nThe current diff:\n{_cut(await self._diff(), DIFF_CHARS) or '(no changes)'}")
@@ -364,7 +399,9 @@ class Swarm:
             jobs, slots = [], []
             for slot in verifiers:
                 accept, reject = (self.roles[slot].verdict or VERDICT_WORDS.get(slot, ("PASS", "FAIL")))
-                vmsg = (f"Task: {request}\nThe change:\n```diff\n{diff or '(no changes)'}\n```\n"
+                vmsg = (f"Task: {request}\n"
+                        + (f"<context>\n{context}\n</context>\n" if context and self.gets_context(slot, "edit") else "")
+                        + f"The change:\n```diff\n{diff or '(no changes)'}\n```\n"
                         + (f"Checks run after the change: {check_note}\n" if slot == "tester" else "")
                         + f"End with exactly one line: `VERDICT: {accept}` or `VERDICT: {reject}`.")
                 title = "Prove it works" if slot == "tester" else "Review the change"
@@ -428,7 +465,8 @@ class Swarm:
         for i, q in enumerate(questions):
             msg = (f"Question: {q}\n" + (f"(part of: {request})\n" if q != request else "")
                    + (f"Plan:\n{plan_text}\n" if plan_text else "")
-                   + (f"<context>\n{context}\n</context>\n" if context else "") + "Answer it.")
+                   + (f"<context>\n{context}\n</context>\n"
+                      if context and self.gets_context("researcher", "research") else "") + "Answer it.")
             jobs.append(self.assign("researcher", msg, title=f"Research: {q[:60]}", index=i, group=group,
                                     user=user, secrets=secrets))
         results = await asyncio.gather(*jobs)
@@ -446,7 +484,8 @@ class Swarm:
         accept, reject = self.roles["reviewer"].verdict or VERDICT_WORDS["reviewer"]
         plan_text = "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1))
         msg = (f"Task: {request}\n" + (f"Plan:\n{plan_text}\n" if plan_text else "")
-               + (f"<context>\n{context}\n</context>\n" if context else "")
+               + (f"<context>\n{context}\n</context>\n" if context and self.gets_context("reviewer", "review")
+                  else "")
                + f"Review what the task names. End with exactly one line: `VERDICT: {accept}` or `VERDICT: {reject}`.")
         _, out, run_status = await self.assign("reviewer", msg, title="Review", user=user, secrets=secrets)
         v = verdict_of(out)

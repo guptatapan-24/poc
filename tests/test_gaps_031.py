@@ -349,3 +349,72 @@ def test_views_never_change_the_mode_under_a_running_command():
         ro.write_file("a.txt", b"x")
     rw.write_file("a.txt", b"x")
     assert sb.written == {"a.txt": b"x"} and ro.workdir == "/workspace" and ro.id == "team-1"
+
+
+# ---- 17: which roles get the context -----------------------------------------------------------------------------
+PACK = "PACK: ops.py:16 holds mean()"
+
+
+def _first_task(model):
+    from langchain_core.messages import HumanMessage
+
+    return next(str(m.content) for m in model.prompts[0] if isinstance(m, HumanMessage))
+
+
+def _ctx_team(tmp_path, **kw):
+    from adk.swarm import Role, Swarm
+    from adk.testing import ScriptedModel
+
+    models = {"coordinator": ScriptedModel(script=["1. fix it"]), "worker": ScriptedModel(script=["fixed"]),
+              "tester": ScriptedModel(script=["VERDICT: PASS"]), "reviewer": ScriptedModel(script=["VERDICT: APPROVE"])}
+    roles = {slot: Role(slot, model=m) for slot, m in models.items()}
+    swarm = Swarm(roles, state_dir=tmp_path / "s", context=lambda req: PACK, diff=lambda: "+x", **kw)
+    return swarm, models
+
+
+def test_the_coordinator_does_not_get_the_context_by_default(tmp_path):
+    swarm, models = _ctx_team(tmp_path)
+    assert swarm.run("fix mean", brief="python repo").status == "done"
+    plan = _first_task(models["coordinator"])
+    assert PACK not in plan and "python repo" in plan  # the brief only
+    assert PACK in _first_task(models["worker"]) and "<context>" in _first_task(models["worker"])
+    assert PACK not in _first_task(models["tester"]) and PACK not in _first_task(models["reviewer"])
+
+
+def test_plan_context_gives_the_coordinator_a_summary(tmp_path):
+    seen = []
+
+    def summary(request, context):
+        seen.append(context)
+        return "1 place: ops.py:16"
+
+    swarm, models = _ctx_team(tmp_path, plan_context=summary)
+    swarm.run("fix mean")
+    plan = _first_task(models["coordinator"])
+    assert "1 place: ops.py:16" in plan and PACK not in plan and seen == [PACK]
+
+
+def test_context_roles_choose_who_gets_it(tmp_path):
+    import pytest
+
+    from adk.swarm import Swarm
+
+    swarm, models = _ctx_team(tmp_path, context_roles=["coordinator", "worker", "tester"])
+    swarm.run("fix mean")
+    assert PACK in _first_task(models["coordinator"]) and PACK in _first_task(models["worker"])
+    assert PACK in _first_task(models["tester"]) and PACK not in _first_task(models["reviewer"])
+    swarm, models = _ctx_team(tmp_path / "b", context_roles=[])
+    swarm.run("fix mean")
+    assert all(PACK not in _first_task(m) for m in models.values())
+    with pytest.raises(ValueError, match="context_roles"):
+        Swarm({}, state_dir=tmp_path, context_roles=["boss"])
+
+
+def test_a_failing_plan_context_is_not_fatal(tmp_path):
+    def broken(request, context):
+        raise RuntimeError("no summary")
+
+    swarm, models = _ctx_team(tmp_path, plan_context=broken)
+    result = swarm.run("fix mean")
+    assert result.status == "done" and PACK not in _first_task(models["coordinator"])
+    assert any(s.title == "plan_context failed" for s in result.trace.steps)
