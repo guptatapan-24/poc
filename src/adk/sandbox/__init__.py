@@ -15,13 +15,15 @@ from ..errors import ConfigError
 from .base import ExecResult, Sandbox, SandboxError, SandboxRefused, supports_network
 from .docker import DockerConfig, DockerSandbox
 from .http import HttpSandbox
+from .view import ModeGate, SandboxView, views
 
 EXEC_PERMISSION = "sandbox:exec"
 NETWORK_PERMISSION = "net:allow"
 NETWORK_TOOL = "sandbox_network"
 
-__all__ = ["DockerConfig", "DockerSandbox", "EXEC_PERMISSION", "ExecResult", "HttpSandbox", "NETWORK_PERMISSION",
-           "Sandbox", "SandboxError", "SandboxRefused", "from_spec", "network_tool"]
+__all__ = ["DockerConfig", "DockerSandbox", "EXEC_PERMISSION", "ExecResult", "HttpSandbox", "ModeGate",
+           "NETWORK_PERMISSION", "Sandbox", "SandboxError", "SandboxRefused", "SandboxView", "from_spec", "network_tool",
+           "views"]
 
 
 def default_name(agent: str) -> str:

@@ -212,3 +212,140 @@ def test_exec_output_config_shapes_what_the_model_sees(make_agent, tmp_path):
     assert _result(plain).count("collecting") == 300  # without exec_output: as in 0.3.0
     with pytest.raises(ConfigError):
         make_agent(exec_output={"failure_pattern": "(unclosed"})
+
+
+# ---- 15: per-role sandbox in the swarm -------------------------------------------------------------------------------
+class ModeSandbox:
+    """A fake shared sandbox that records the mount mode every command ran under."""
+
+    network_switch = True
+    workdir = "/workspace"
+
+    def __init__(self):
+        import threading
+
+        self.readonly, self.network, self.running = False, False, False
+        self.runs, self.ensured, self.written, self.closed = [], [], {}, 0
+        self.lock = threading.Lock()
+
+    @property
+    def id(self):
+        return "team-1"
+
+    def ensure(self, *, readonly=None, network=None):
+        self.ensured.append(readonly)
+        if readonly is not None:
+            self.readonly = readonly
+        if network is not None:
+            self.network = network
+
+    def exec(self, command, *, timeout=600, on_output=None):
+        from adk.sandbox import ExecResult
+
+        self.runs.append((command, self.readonly))
+        return ExecResult(code=0, output=f"ran {command}\n", seconds=0.01)
+
+    def read_file(self, path):
+        return self.written.get(path, b"")
+
+    def write_file(self, path, data):
+        if self.readonly:
+            raise PermissionError("read-only mount")
+        self.written[path] = data
+
+    def list_files(self, path=""):
+        return []
+
+    def close(self):
+        self.closed += 1
+
+
+def _team(tmp_path, sandbox, **role_kw):
+    from adk.swarm import Role, Swarm
+    from adk.testing import ScriptedModel, call
+
+    worker = ScriptedModel(script=[call("execute", "w1", command="make change"), "changed"])
+    tester = ScriptedModel(script=[call("execute", "t1", command="run tests"), "VERDICT: PASS"])
+    reviewer = ScriptedModel(script=[call("execute", "r1", command="look"), "VERDICT: APPROVE"])
+    common = {"permissions": ["sandbox:exec"], "offered": ["execute"]}
+    roles = {"worker": Role("w", model=worker, **common, **role_kw.get("worker", {})),
+             "tester": Role("t", model=tester, writable=["/tests/**"], **common, **role_kw.get("tester", {})),
+             "reviewer": Role("r", model=reviewer, **common, **role_kw.get("reviewer", {}))}
+    swarm = Swarm(roles, state_dir=tmp_path / "s", sandbox=sandbox, diff=lambda: "+x")
+    return swarm, {"worker": worker, "tester": tester, "reviewer": reviewer}
+
+
+def test_each_role_gets_its_view_of_the_team_sandbox(tmp_path):
+    sb = ModeSandbox()
+    swarm, models = _team(tmp_path, sb, reviewer={"sandbox": "none"})
+    result = swarm.run("do it")
+    assert result.status == "done", result.output
+    # the worker ran writable; the tester read-only, and its `writable` allow-list did not refuse the command
+    assert sb.runs == [("make change", False), ("run tests", True)]
+    # the reviewer has no sandbox: its execute is not even a tool it has
+    assert swarm.agent("reviewer").sandbox is None
+    assert "Shell commands" not in str(models["reviewer"].prompts[0][0].content)
+    assert swarm.agent("tester").sandbox.readonly and not swarm.agent("worker").sandbox.readonly
+    assert swarm.agent("tester").sandbox.sandbox is sb
+    swarm.agent("tester").close()
+    assert sb.closed == 0  # a view owns nothing
+    swarm.close()
+    assert sb.closed == 1
+
+
+def test_role_sandbox_choices_and_errors(tmp_path):
+    import pytest
+
+    from adk.swarm import Role, Swarm
+
+    sb, own = ModeSandbox(), ModeSandbox()
+    swarm, _ = _team(tmp_path, sb, tester={"sandbox": "writable"}, reviewer={"sandbox": own})
+    assert not swarm.role_sandbox("tester").readonly and swarm.role_sandbox("reviewer") is own
+    with pytest.raises(ValueError, match=r"Swarm\(sandbox"):
+        Swarm({"worker": Role("w", sandbox="readonly")}, state_dir=tmp_path / "x")
+    with pytest.raises(ValueError, match="not 'ro'"):
+        Swarm({"worker": Role("w", sandbox="ro")}, state_dir=tmp_path / "x", sandbox=sb)
+    # 0.3.0 hosts: no team sandbox, one sandbox for every role through agent_options, unchanged
+    old = Swarm({"worker": Role("w"), "tester": Role("t")}, state_dir=tmp_path / "y", agent_options={"sandbox": sb})
+    assert old.agent("worker").sandbox is sb and old.agent("tester").sandbox is sb
+    per_role = Swarm({"worker": Role("w", agent_options={"sandbox": own})}, state_dir=tmp_path / "z",
+                     agent_options={"sandbox": sb})
+    assert per_role.agent("worker").sandbox is own
+
+
+def test_views_never_change_the_mode_under_a_running_command():
+    import threading
+    import time
+
+    from adk.sandbox import views
+
+    sb = ModeSandbox()
+    started, release = threading.Event(), threading.Event()
+    plain_exec = sb.exec
+
+    def slow_exec(command, **kw):
+        if command == "slow":
+            started.set()
+            release.wait(5)
+        return plain_exec(command, **kw)
+
+    sb.exec = slow_exec
+    ro, rw = views(sb)
+    t1 = threading.Thread(target=ro.exec, args=("slow",))
+    t1.start()
+    started.wait(5)
+    ro.exec("fast read")  # same mode: runs beside the slow one
+    t2 = threading.Thread(target=rw.exec, args=("write",))
+    t2.start()
+    time.sleep(0.1)
+    assert [c for c, _ in sb.runs] == ["fast read"]  # the writable command waits for the read-only ones
+    release.set()
+    t1.join(5)
+    t2.join(5)
+    assert sb.runs == [("fast read", True), ("slow", True), ("write", False)]
+    import pytest
+
+    with pytest.raises(PermissionError):
+        ro.write_file("a.txt", b"x")
+    rw.write_file("a.txt", b"x")
+    assert sb.written == {"a.txt": b"x"} and ro.workdir == "/workspace" and ro.id == "team-1"

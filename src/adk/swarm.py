@@ -26,6 +26,7 @@ from typing import Any, Callable, Iterable, Literal, Sequence
 
 from .agent import Agent
 from .compile import as_tool
+from .sandbox.view import views
 from .trace import Trace
 
 SLOTS = ("coordinator", "worker", "tester", "reviewer", "researcher")
@@ -35,6 +36,7 @@ VERDICT_WORDS = {"tester": ("PASS", "FAIL"), "reviewer": ("APPROVE", "CHANGES")}
 VERDICT = re.compile(r"VERDICT\s*:\s*\**\s*([A-Za-z_]+)\b", re.I)
 DIFF_CHARS = 8000
 CHECK_CHARS = 4000
+_KEEP = object()  # role_sandbox: leave the agent's sandbox to agent_options
 
 
 def verdict_of(text: str | None) -> str:
@@ -63,7 +65,12 @@ class Role:
     `tools`: the role's own tools. `offered`: the tool names its model sees, built-ins included (default: the names of
     `tools`, so no built-in is offered unless listed). `writable`: path patterns it may write; default: anywhere for the
     worker, nowhere for every other role. `deny`, `permissions`: its ADK permissions. `verdict`: (accept, reject) words
-    for a verifier. `spec`: any other `AgentSpec` field (limits, skills...). `middleware`: the product's own."""
+    for a verifier. `spec`: any other `AgentSpec` field (limits, skills, exec_output...). `middleware`: the product's
+    own.
+
+    `sandbox`: this role's view of the team's sandbox (`Swarm(sandbox=...)`): "writable", "readonly", "none" (no
+    sandbox: no `execute`), or a sandbox object of its own. Default with a team sandbox: writable for the worker,
+    read-only for every other role. `agent_options`: more `Agent(...)` keywords for this role only (over the swarm's)."""
 
     prompt: str
     name: str | None = None
@@ -79,6 +86,11 @@ class Role:
     limits: dict[str, Any] = field(default_factory=dict)
     spec: dict[str, Any] = field(default_factory=dict)
     middleware: Sequence[Any] = ()
+    sandbox: Any = None
+    agent_options: dict[str, Any] = field(default_factory=dict)
+
+
+SANDBOX_MODES = ("writable", "readonly", "none")
 
 
 @dataclass
@@ -118,10 +130,20 @@ class Swarm:
                  files: Callable[..., Any] | None = None, max_rounds: int = 3, max_parallel: int = 2,
                  parallel_edits: bool = False, sinks: Iterable[Any] = (), permission_map: Any = None,
                  decider: Any = None, name: str = "swarm", labels: dict[str, Any] | None = None,
-                 agent_options: dict[str, Any] | None = None) -> None:
+                 agent_options: dict[str, Any] | None = None, sandbox: Any = None) -> None:
         unknown = sorted(set(roles) - set(SLOTS))
         if unknown:
             raise ValueError(f"unknown role slots {unknown}: use {', '.join(SLOTS)}")
+        for slot, role in roles.items():
+            if isinstance(role.sandbox, str):
+                if role.sandbox not in SANDBOX_MODES:
+                    raise ValueError(f"role {slot}: sandbox is {', '.join(SANDBOX_MODES)} or a sandbox object, "
+                                     f"not {role.sandbox!r}")
+                if role.sandbox != "none" and sandbox is None:
+                    raise ValueError(f"role {slot}: sandbox {role.sandbox!r} is a view of the team's sandbox: pass "
+                                     "Swarm(sandbox=...)")
+        self.sandbox = sandbox  # the team's one sandbox; each role gets its own view of it (Role.sandbox)
+        self._views = views(sandbox) if sandbox is not None else None
         if max_rounds < 1 or max_parallel < 1:
             raise ValueError("max_rounds and max_parallel must be at least 1")
         self.roles = dict(roles)
@@ -160,12 +182,36 @@ class Swarm:
                         "write_tools": list(role.write_tools)},
             "limits": {"max_steps": 30, "per": "turn", "retry_backoff_seconds": 2, **role.limits},
             "telemetry": {"capture": "preview", "otel": False}, **role.spec}
+        options = {**self.agent_options, **role.agent_options}
+        view = self.role_sandbox(slot)
+        if view is not _KEEP:
+            options["sandbox"] = view
         built = Agent(spec, tools=tools, model=model_obj, models=None if model_obj is not None else self.models,
                       permission_map=self.permission_map, decider=self.decider, sinks=self.sinks,
                       state_dir=self.state_dir / key, base_dir=self.base_dir, middleware=list(role.middleware),
-                      **self.agent_options)
+                      **options)
         self._agents[key] = built
         return built
+
+    def role_sandbox(self, slot: str) -> Any:
+        """The sandbox a role's agent gets: its own object, a view of the team's sandbox (writable for the worker,
+        read-only for the others unless `Role.sandbox` says), None for "none". Without a team sandbox and without a
+        `Role.sandbox`, nothing is decided here (`agent_options` may still pass one, as in 0.3.0)."""
+        role = self.roles[slot]
+        mode = role.sandbox
+        if mode is not None and not isinstance(mode, str):
+            return mode
+        if mode == "none":
+            return None
+        if self._views is None:
+            return _KEEP
+        mode = mode or ("writable" if slot == "worker" else "readonly")
+        return self._views[0] if mode == "readonly" else self._views[1]
+
+    def close(self) -> None:
+        """Stop the team's sandbox (the roles' views own nothing). Runs started later start it again."""
+        if self.sandbox is not None:
+            self.sandbox.close()
 
     async def assign(self, slot: str, message: str, *, title: str, index: int = 0, group: str | None = None,
                      round_no: int | None = None, user: Any = None, secrets: Iterable[str] = ()) -> tuple[str, str, str]:

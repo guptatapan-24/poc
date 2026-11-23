@@ -37,7 +37,7 @@ Slots: `coordinator`, `worker`, `tester`, `reviewer`, `researcher`. `edit` needs
 `review` a reviewer; the others are optional (no coordinator: no plan step; no verifier: only the checks decide).
 
 `Role(prompt, *, name, model, tools, offered, builtin_prompt=False, writable, write_tools, deny, permissions, verdict,
-limits, spec, middleware)`:
+limits, spec, middleware, sandbox, agent_options)`:
 
 - Each role is its own `Agent` (state under `state_dir/<slot>`), with its own `deny` list and permissions.
 - **Lean by default**: `offered` defaults to the names of the role's `tools`, so no deepagents built-in (`ls`,
@@ -49,8 +49,27 @@ limits, spec, middleware)`:
 - `model`: a tier or id (from the swarm's `models` dict, or ADK's resolution), or a chat model object.
 - `verdict`: the (accept, reject) words. Defaults: tester `PASS` / `FAIL`, reviewer `APPROVE` / `CHANGES`. A verifier's
   reply must end with `VERDICT: <word>`; a missing verdict counts as a fail.
-- `spec`: any other `AgentSpec` field (limits, skills, endpoint...). `Swarm(agent_options={...})` adds `Agent(...)`
-  keywords for every role.
+- `spec`: any other `AgentSpec` field (limits, skills, endpoint, exec_output...). `Swarm(agent_options={...})` adds
+  `Agent(...)` keywords for every role; `Role(agent_options={...})` for that role only (it wins).
+
+## One sandbox, a view per role
+
+`Swarm(..., sandbox=team_sandbox)` gives the team one sandbox (any `adk.sandbox` backend), and each role its own view
+of it (`adk.sandbox.SandboxView`), by `Role(sandbox=...)`:
+
+| `Role.sandbox` | The role's agent gets |
+|---|---|
+| not set | writable for the worker, read-only for every other role |
+| `"writable"` / `"readonly"` | that view of the team's sandbox |
+| `"none"` | no sandbox: no `execute` |
+| a sandbox object | that sandbox, its own |
+
+A read-only view is a read-only sandbox to ADK: commands run on a read-only mount (for docker the container is recreated
+with the mode the command needs; the workspace is a bind mount, nothing is lost), the role's file tools are read-only,
+and its `[surface] writable` allow-list does not refuse its `execute`. Views of one sandbox share a gate: commands of one
+mode run side by side, a change of mode waits until the running commands of the other mode have finished. A view's
+`close()` does nothing; `swarm.close()` stops the team's sandbox. Without `sandbox=`, nothing changes from 0.3.0
+(`agent_options={"sandbox": ...}` still gives every role the same one).
 
 ## The loop
 
