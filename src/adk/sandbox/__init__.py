@@ -41,7 +41,7 @@ def from_spec(spec: Any, base_dir: Path) -> Any:
         root = w.path if Path(w.path).is_absolute() else str(base_dir / w.path)
         config = DockerConfig(image=s.image or "", memory=s.memory, cpus=s.cpus, pids=s.pids, network=s.network,
                               read_only=s.read_only or w.read_only, max_containers=s.max_containers, user=s.user,
-                              env=dict(s.env), volumes=dict(s.volumes), protect=list(w.protect),
+                              env=dict(s.env), volumes=dict(s.volumes), protect=list(w.protect), allow_git=w.allow_git,
                               max_file_bytes=w.max_file_bytes, pull=s.pull)
         return DockerSandbox(name, root, config)
     url = s.url or (os.environ.get(s.url_env, "") if s.url_env else "")

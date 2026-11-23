@@ -562,3 +562,16 @@ def test_a_read_only_sandbox_makes_the_file_tools_read_only(make_agent, tmp_path
     assert run.status == "done" and "read-only" in _results(model)["c1"]
     assert not (tmp_path / "work" / "a.txt").exists()
     assert "read-only" in str(model.prompts[0][0].content)
+
+
+@pytest.mark.skipif(__import__("sys").platform != "win32", reason="Windows name aliasing")
+def test_docker_protects_git_by_its_real_name_and_its_aliases(tmp_path):
+    sb = _docker(tmp_path, protect=[])
+    (tmp_path / "w" / ".GIT").mkdir()
+    mounts = [m for host, m in sb.protected_mounts()]
+    assert mounts == ["/workspace/.GIT"]  # the name on disk, and .git even with an empty protect list
+    for alias in (".git/config", ".GIT/config", ".git./config", ".git /config"):
+        with pytest.raises(PathRefused):
+            sb.write_file(alias, b"evil")
+    with pytest.raises(PathRefused):
+        sb.write_file("a.txt:evil", b"x")

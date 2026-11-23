@@ -15,6 +15,7 @@ path = "work"
 read_only = false           # true: nothing in it is ever written
 protect = [".git"]          # paths or globs never written ("secrets/**", "*.lock")
 max_file_bytes = 2000000    # larger files are neither read nor written
+allow_git = false           # true: the agent may write .git (off: never, whatever protect says)
 ```
 
 In Python: `Agent(name=..., prompt=..., workspace="work")`, or `workspace={"path": "work", "read_only": True}`.
@@ -39,6 +40,9 @@ Every path the tools touch is checked as hostile, because a sandbox (or the agen
 | the resolved path must still be inside the folder | anything the checks above missed |
 | `max_file_bytes` on reads and writes | filling the context or the disk |
 | `protect` and `read_only` on writes, edits, deletes and uploads | planting git hooks or config that host tools would obey |
+| names are compared the way the filesystem compares them: per component, trailing dots and spaces dropped and case folded on Windows and macOS; with the folder known, the target's real path (8.3 short names expanded) is compared with each protected entry's real path | `.GIT/config`, `.git./config`, `.git /x`, `GIT~1/config` reaching the real `.git` |
+| a `.git` component is never written unless `allow_git` | a `protect` list that forgot it |
+| `:` in a name and reserved device names (`CON`, `NUL`, `COM1`, `LPT1`...) are refused, for reads too | alternate data streams (`a.txt:evil`) and devices |
 | the folder itself must exist, be a folder, and not be a link | a workspace that is really somewhere else |
 
 Check-then-open is not atomic: something that races the agent inside the folder could swap a component between the

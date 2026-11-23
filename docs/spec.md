@@ -158,6 +158,7 @@ the sources send. A callable that raises is reported as `pitfalls.failed` and th
 | `read_only` | `false` | Nothing in it is ever written, by the file tools or a sandbox |
 | `protect` | `[".git"]` | Paths or globs never written. A docker sandbox mounts existing ones read-only |
 | `max_file_bytes` | 2000000 | Larger files are neither read nor written |
+| `allow_git` | `false` | Let the agent write a `.git` folder. Off: a path through `.git`, in any spelling the filesystem treats as the same, is never written |
 
 ## `[sandbox]`
 

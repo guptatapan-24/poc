@@ -190,3 +190,68 @@ def test_offloads_stay_out_of_the_folder(make_agent, tree):
 def test_a_missing_workspace_is_a_config_error(make_agent):
     with pytest.raises(ConfigError, match="workspace folder not found"):
         make_agent(workspace="nope")
+
+
+# ---- aliases of a protected name (case, trailing dots/spaces, 8.3, streams, devices) --------------------------------
+WINDOWS = pytest.mark.skipif(sys.platform != "win32", reason="Windows name aliasing")
+
+
+@WINDOWS
+@pytest.mark.parametrize("alias", [".GIT/config", ".Git/hooks/pre-commit", ".git./config", ".git /x", ".git. ./x",
+                                   ".GIT"])
+def test_aliases_of_git_are_protected(tree, alias):
+    root, _ = tree
+    backend = WorkspaceBackend(root)
+    assert ws.protected(alias, [".git"], root)
+    assert ws.protected(alias, [], root)  # always, even when protect forgot it
+    result = backend.write("/" + alias, "evil")
+    assert result.error, alias
+    assert (root / ".git" / "config").read_text() == "[core]\n"
+    assert not (root / ".git" / "x").exists() and not (root / ".git" / "hooks").exists()
+
+
+@WINDOWS
+def test_an_8_3_short_name_of_git_is_protected(tree):
+    root, _ = tree
+    res = subprocess.run(["cmd", "/c", "dir", "/x", "/a", str(root)], capture_output=True, text=True, timeout=30)
+    short = next((line.split()[-2] for line in res.stdout.splitlines()
+                  if line.rstrip().endswith(" .git") and "~" in line), None)
+    if not short:
+        pytest.skip("8.3 names are off on this volume")
+    backend = WorkspaceBackend(root)
+    assert ws.protected(f"{short}/config", [".git"], root)
+    assert backend.write(f"/{short}/config", "evil").error
+    assert (root / ".git" / "config").read_text() == "[core]\n"
+
+
+@WINDOWS
+def test_protect_entries_are_case_insensitive_too(tree):
+    root, _ = tree
+    (root / "Secrets").mkdir()
+    backend = WorkspaceBackend(root, protect=["secrets", "*.LOCK"])
+    assert backend.write("/SECRETS/key.txt", "x").error and backend.write("/secrets./key.txt", "x").error
+    assert backend.write("/poetry.lock", "x").error
+    assert backend.write("/src/ok.py", "x = 1\n").error is None  # normal files still work
+
+
+@pytest.mark.parametrize("bad", ["a.txt:evil", "src/a.py:$DATA", "CON", "nul.txt", "src/COM1", "LPT9.log", "aux ",
+                                 ". .", "..."])
+def test_streams_devices_and_dot_names_are_refused(tree, bad):
+    root, _ = tree
+    with pytest.raises(PathRefused):
+        ws.check(root, bad)
+    assert WorkspaceBackend(root).write("/" + bad, "x").error
+
+
+def test_allow_git_lets_the_agent_write_git(tree):
+    root, _ = tree
+    backend = WorkspaceBackend(root, protect=[], allow_git=True)
+    assert backend.write("/.git/info/exclude", "x\n").error is None
+    assert WorkspaceBackend(root, protect=[]).write("/.git/info/exclude", "x\n").error
+
+
+def test_ordinary_names_with_dots_and_case_still_work(tree):
+    root, _ = tree
+    backend = WorkspaceBackend(root)
+    for path in ("/README.MD", "/src/.gitignore", "/docs/v1.2/notes.txt", "/.github/workflows/ci.yml", "/console.py"):
+        assert backend.write(path, "ok").error is None, path

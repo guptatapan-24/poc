@@ -190,6 +190,8 @@ class WorkspaceSpec(_Model):
     protect: list[str] = Field(default_factory=lambda: [".git"], description="Paths or globs never written (a "
                                "sandbox mounts existing ones read-only).")
     max_file_bytes: int = Field(2_000_000, gt=0, description="Larger files are neither read nor written.")
+    allow_git: bool = Field(False, description="Let the agent write a `.git` folder. Off: any path through `.git` "
+                                              "(in any spelling the filesystem treats as the same) is never written.")
 
 
 class SandboxSpec(_Model):

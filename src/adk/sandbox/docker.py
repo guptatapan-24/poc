@@ -59,6 +59,7 @@ class DockerConfig:
     env: dict[str, str] = field(default_factory=dict)
     volumes: dict[str, str] = field(default_factory=dict)  # named volume -> path inside (e.g. /workspace/node_modules)
     protect: list[str] = field(default_factory=lambda: [".git"])
+    allow_git: bool = False
     max_file_bytes: int = ws.MAX_FILE_BYTES
     pull: bool = True
     docker: str = field(default_factory=docker_binary)
@@ -108,8 +109,10 @@ class DockerSandbox:
 
     def protected_mounts(self) -> list[tuple[Path, str]]:
         """(host path, path inside) of every `protect` entry that exists as a real file or folder."""
-        out = []
-        for entry in self.cfg.protect:
+        out: list[tuple[Path, str]] = []
+        real_root = Path(os.path.realpath(self.workspace))
+        entries = [*self.cfg.protect, *(() if self.cfg.allow_git else ws.ALWAYS_PROTECTED)]
+        for entry in entries:
             try:
                 parts = ws.parts_of(entry)
                 if not parts or any(c in "*?[" for c in entry):
@@ -117,7 +120,16 @@ class DockerSandbox:
                 full = ws.check(self.workspace, entry, must_exist=True)
             except (ws.PathRefused, FileNotFoundError):
                 continue
-            out.append((full, MOUNT + "/" + "/".join(parts)))
+            # the name as it is on disk (`.GIT` for an entry `.git` on a case-insensitive filesystem; 8.3 expanded):
+            # a mount over the spelling of the entry would miss the real folder on a case-sensitive engine
+            real = Path(os.path.realpath(full))
+            try:
+                rel = real.relative_to(real_root)
+            except ValueError:
+                continue
+            item = (real, MOUNT + "/" + rel.as_posix())
+            if item not in out:
+                out.append(item)
         return out
 
     def run_argv(self, *, readonly: bool, network: bool) -> list[str]:
@@ -273,7 +285,7 @@ class DockerSandbox:
     def _writable(self, path: str) -> None:
         if self.readonly:
             raise ws.PathRefused(f"the sandbox is read-only: {path} was not written")
-        if ws.protected(path, self.cfg.protect):
+        if ws.protected(path, self.cfg.protect, self.workspace, allow_git=self.cfg.allow_git):
             raise ws.PathRefused(f"{path} is protected and is never written")
 
     def read_file(self, path: str) -> bytes:

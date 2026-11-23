@@ -9,7 +9,10 @@ sandbox writes there can be read back, so every path is checked as hostile:
   path is refused, never followed, and links are left out of listings, glob and grep;
 * the resolved path must still be inside the folder;
 * files over `max_file_bytes` are neither read nor written;
-* `protect` paths (default `.git`) and, with `read_only`, everything, are never written.
+* `protect` paths (default `.git`) and, with `read_only`, everything, are never written. They are compared the way
+  the filesystem compares names (`.GIT`, `.git.`, `.git ` and 8.3 short names such as `GIT~1` are `.git` on Windows),
+  and a `.git` component is never written unless `allow_git`;
+* `:` (alternate data streams) and reserved device names (`CON`, `NUL`, `COM1`...) are refused in any name.
 
 The same checks are used by host code that reads a sandbox's files (`check`, `read_bytes`, `write_bytes`, `list_dir`).
 What deepagents offloads (big tool results, old history) stays in the graph's state under `/.adk_scratch/`, never in
@@ -22,6 +25,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import stat
+import sys
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
@@ -46,6 +50,23 @@ def is_link(st: os.stat_result) -> bool:
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & REPARSE)
 
 
+#: Windows reserved device names: a file named like this (any extension) is the device, not a file.
+DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", *(f"COM{i}" for i in range(10)),
+           *(f"LPT{i}" for i in range(10)), "COM\u00b9", "COM\u00b2", "COM\u00b3", "LPT\u00b9", "LPT\u00b2", "LPT\u00b3"}
+#: Filesystems that fold case and drop trailing dots and spaces (Windows, and macOS by default).
+CASE_INSENSITIVE = sys.platform in ("win32", "darwin")
+#: Always protected from writes and deletes, whatever `protect` says, unless a workspace allows it explicitly.
+ALWAYS_PROTECTED = (".git",)
+
+
+def canon(part: str) -> str:
+    """One component as the filesystem compares it: trailing dots and spaces dropped and case folded where the
+    filesystem does that, so `.GIT`, `.git.` and `.git ` all are `.git`."""
+    if CASE_INSENSITIVE:
+        return part.rstrip(" .").casefold() or part
+    return part
+
+
 def parts_of(path: str) -> tuple[str, ...]:
     """The components of a virtual or relative path, after the refusals that need no disk."""
     text = str(path or "")
@@ -55,8 +76,13 @@ def parts_of(path: str) -> tuple[str, ...]:
     if text.startswith("~") or (len(text) > 1 and text[1] == ":") or text.startswith("//"):
         raise PathRefused(f"not a path inside the workspace: {path!r}")
     parts = tuple(p for p in PurePosixPath("/" + text.lstrip("/")).parts[1:] if p not in ("", "."))
-    if ".." in parts:
+    if any(p.strip(" .") == "" for p in parts):  # "..", "...", ". .": dots and spaces only
         raise PathRefused(f"'..' is not allowed: {path!r}")
+    for part in parts:
+        if ":" in part:  # an alternate data stream (file:stream) on Windows; never a plain name anywhere
+            raise PathRefused(f"':' is not allowed in a name (alternate data stream): {path!r}")
+        if part.rstrip(" .").split(".")[0].strip().upper() in DEVICES:
+            raise PathRefused(f"reserved device name: {path!r}")
     return parts
 
 
@@ -134,15 +160,52 @@ def list_dir(root: str | Path, path: str = "") -> list[dict[str, Any]]:
     return sorted(out, key=lambda e: e["name"])
 
 
-def protected(path: str, patterns: Iterable[str]) -> bool:
-    """`.git` protects `/.git` and everything under it; glob patterns (`*.lock`, `secrets/**`) match the relative path."""
-    rel = "/".join(parts_of(path))
-    for pattern in patterns:
-        pat = pattern.replace("\\", "/").strip("/")
-        if not pat:
+def _real(path: Path) -> str:
+    """The real, normalised location of `path`: its deepest existing ancestor through realpath (which expands 8.3 short
+    names such as GIT~1 and fixes case on Windows), plus the missing tail in canonical form."""
+    tail: list[str] = []
+    cur = path
+    while not os.path.lexists(cur) and cur.parent != cur:
+        tail.append(canon(cur.name))
+        cur = cur.parent
+    real = os.path.normcase(os.path.realpath(cur))
+    return os.path.join(real, *reversed(tail)) if tail else real
+
+
+def protected(path: str, patterns: Iterable[str], root: str | Path | None = None, *, allow_git: bool = False) -> bool:
+    """True when `path` must not be written. Compared by components in canonical form (`canon`): `.git` protects
+    `/.git` and everything under it, also written `.GIT`, `.git.` or `.git `; glob patterns (`*.lock`, `secrets/**`)
+    match the canonical relative path. A component that is `.git` is always protected unless `allow_git`. With `root`,
+    the target's real location (8.3 names expanded) is also compared with each protected entry's real location."""
+    parts = [canon(p) for p in parts_of(path)]
+    if not allow_git and any(p in ALWAYS_PROTECTED for p in parts):
+        return True
+    rel = "/".join(parts)
+    literal: list[tuple[str, ...]] = []
+    for pattern in [*patterns, *(() if allow_git else ALWAYS_PROTECTED)]:
+        try:
+            pat_parts = tuple(canon(p) for p in parts_of(pattern.replace("\\", "/").strip("/")))
+        except PathRefused:
             continue
-        if rel == pat or rel.startswith(pat + "/") or fnmatch.fnmatchcase(rel, pat):
+        if not pat_parts:
+            continue
+        if tuple(parts[:len(pat_parts)]) == pat_parts:
             return True
+        if any(c in "*?[" for c in pattern):
+            if fnmatch.fnmatchcase(rel, "/".join(pat_parts)):
+                return True
+        else:
+            literal.append(pat_parts)
+    if root is not None and literal:
+        base = Path(root)
+        target = _real(base.joinpath(*parts_of(path)))
+        for pat_parts in literal:
+            entry = base.joinpath(*pat_parts)
+            if not os.path.lexists(entry):
+                continue
+            real = _real(entry)
+            if target == real or target.startswith(real.rstrip(os.sep) + os.sep):
+                return True
     return False
 
 
@@ -167,12 +230,13 @@ class WorkspaceBackend(FilesystemBackend):
     """deepagents' `FilesystemBackend` in virtual mode, with the checks above on every path it touches."""
 
     def __init__(self, root: str | Path, *, read_only: bool = False, protect: Iterable[str] = (".git",),
-                 max_file_bytes: int = MAX_FILE_BYTES) -> None:
+                 max_file_bytes: int = MAX_FILE_BYTES, allow_git: bool = False) -> None:
         root = resolve_root(root)
         super().__init__(root_dir=root, virtual_mode=True, max_file_size_mb=max(1, -(-max_file_bytes // 1_048_576)))
         self.root = root
         self.read_only = read_only
         self.protect = [p for p in protect if p]
+        self.allow_git = allow_git
         self.max_file_bytes = max_file_bytes
 
     # ---- the checks ------------------------------------------------------------------------------------
@@ -194,7 +258,7 @@ class WorkspaceBackend(FilesystemBackend):
             return str(e)
         if self.read_only:
             return f"the workspace is read-only: {path} was not written"
-        if protected(path, self.protect):
+        if protected(path, self.protect, self.cwd, allow_git=self.allow_git):
             return f"{path} is protected and is never written"
         return None
 

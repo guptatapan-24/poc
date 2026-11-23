@@ -138,9 +138,11 @@ class RemoteFiles(_Executes, BaseSandbox):
     commands in the sandbox. Paths are checked the same way (`..`, links, protected paths, size)."""
 
     def __init__(self, sandbox: Any, ctx: Any, *, default_timeout: int = 600, max_timeout: int = 1800,
-                 read_only: bool = False, protect: Any = (".git",), max_file_bytes: int = ws.MAX_FILE_BYTES) -> None:
+                 read_only: bool = False, protect: Any = (".git",), max_file_bytes: int = ws.MAX_FILE_BYTES,
+                 allow_git: bool = False) -> None:
         self._bind(sandbox, ctx, default_timeout, max_timeout)
         self.read_only, self.protect, self.max_file_bytes = read_only, list(protect), max_file_bytes
+        self.allow_git = allow_git
 
     def _refusal(self, path: str, size: int = 0) -> str | None:
         try:
@@ -149,7 +151,7 @@ class RemoteFiles(_Executes, BaseSandbox):
             return str(e)
         if self.read_only or getattr(self.sandbox, "readonly", False):
             return f"the workspace is read-only: {path} was not written"
-        if ws.protected(path, self.protect):
+        if ws.protected(path, self.protect, allow_git=self.allow_git):
             return f"{path} is protected and is never written"
         if self.max_file_bytes and size > self.max_file_bytes:
             return f"{path} would be too big (the cap is {self.max_file_bytes} bytes)"
@@ -269,7 +271,8 @@ def workspace_backend(ctx: Any, backend: Any, base_dir: Any) -> tuple[Any, str]:
         return backend, ""
     timeouts = {"default_timeout": spec.sandbox.timeout if spec.sandbox else 600,
                 "max_timeout": spec.sandbox.max_timeout if spec.sandbox else 1800}
-    options: dict[str, Any] = ({"protect": wspec.protect, "max_file_bytes": wspec.max_file_bytes} if wspec else {})
+    options: dict[str, Any] = ({"protect": wspec.protect, "max_file_bytes": wspec.max_file_bytes,
+                                "allow_git": wspec.allow_git} if wspec else {})
     # a read-only sandbox makes the file tools read-only too: the host must not write what the sandbox may not
     options["read_only"] = bool((wspec and wspec.read_only) or (spec.sandbox and spec.sandbox.read_only)
                                 or getattr(sandbox, "readonly", False))
