@@ -17,7 +17,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from langgraph.types import Command
 
-from . import pitfalls
+from . import pitfalls, redaction
 from .compile import _resolve, build_graph, open_checkpointer
 from .context import TERMINAL, Approval, RunContext, RunRecord, principal_key
 from .cron import Cron
@@ -27,11 +27,22 @@ from .models import resolve_model
 from .planner import PLAN_APPROVAL, clean_steps, make_plan, plan_message, revise_plan
 from .spec import parse_duration
 from .telemetry import ModelCallRecorder, Telemetry, preview, text_of
+from .trace import Trace
 
 log = logging.getLogger("adk")
 TICK_SECONDS = 0.1
 GOAL_NOTE = "You work in repeated turns on one goal. When the goal is fully done, call `goal_done` with a short summary."
 CONTINUE = "Continue working towards the goal."
+#: How a run ended -> the trace: (kind of the closing step, its status and the trace's).
+TRACE_END = {"done": ("done", "done"), "failed": ("error", "error"), "stopped": ("done", "stopped"),
+             "cancelled": ("done", "cancelled")}
+
+
+class _TraceLink:
+    """Where one run records its steps: its own trace (`owned`), or a trace the host passed in."""
+
+    def __init__(self, trace: Trace, step: str, *, owned: bool, opened: bool, role: str | None) -> None:
+        self.trace, self.step, self.owned, self.opened, self.role = trace, step, owned, opened, role
 
 
 class Conflict(Exception):
@@ -48,15 +59,25 @@ class Runner:
         self.store = agent.store
         self.contexts: dict[str, RunContext] = {}
         self.tasks: dict[str, asyncio.Task[None]] = {}
+        self.traces: dict[str, _TraceLink] = {}
+        self.run_sinks: dict[str, list[Any]] = {}
         self.kill_file = agent.state_dir / "killed"
         self.kill_reason: str | None = self.kill_file.read_text(encoding="utf-8") if self.kill_file.exists() else None
 
     # ---- the public verbs -------------------------------------------------------------------------------
     async def start(self, text: str, principal: Any, *, thread_id: str | None = None, continuous: bool | None = None,
                     trigger: str = "manual", wait_first: bool = False, run_id: str | None = None,
-                    brief: str | None = None, plan: bool | None = None, meta: dict[str, Any] | None = None) -> RunRecord:
+                    brief: str | None = None, plan: bool | None = None, meta: dict[str, Any] | None = None,
+                    trace: Trace | None = None, trace_step: str | None = None, trace_role: str | None = None,
+                    sinks: Any = (), secrets: Any = ()) -> RunRecord:
         """`plan` overrides `plan.enabled` for this run; `brief` is background for the plan and the work; `meta` is the
-        host's own labels (e.g. what kind of turn this is), read by its middleware through `ctx.run.meta`."""
+        host's own labels (e.g. what kind of turn this is), read by its middleware through `ctx.run.meta`.
+
+        `trace`: record this run into the host's trace, under `trace_step` (else under a new `assign` step), with
+        `trace_role` as the role; without one the run keeps a trace of its own (`Agent.trace(run_id)`). `sinks`:
+        telemetry sinks for this run only. `secrets`: values to mask from now on (see `adk.redaction.add_values`)."""
+        if secrets:
+            redaction.add_values(secrets)
         if self.kill_reason:
             raise Conflict(f"This agent was killed: {self.kill_reason}")
         spec = self.agent.spec
@@ -83,6 +104,8 @@ class Runner:
                     raise Conflict("That thread already has an active run.")
         self.store.claim_thread(run.thread_id, owner)
         self.store.save(run)
+        self.run_sinks[run.id] = list(sinks or ())
+        self._link_trace(run, text, trace, trace_step, trace_role)
         ctx = self._context(run)
         ctx.telemetry.emit("run.start", trigger=trigger, continuous=run.continuous, thread_id=run.thread_id,
                            human=principal.human.id if principal.human else None,
@@ -184,6 +207,74 @@ class Runner:
         self.kill_file.unlink(missing_ok=True)
 
     # ---- internals --------------------------------------------------------------------------------------
+    # ---- the run trace ------------------------------------------------------------------------------------
+    def trace_path(self, run_id: str) -> Any:
+        return self.store.root / f"{run_id}.trace.json"
+
+    def _link_trace(self, run: RunRecord, text: str, trace: Trace | None, step: str | None, role: str | None) -> None:
+        name = self.agent.spec.name
+        if trace is None:
+            labels = {"agent": name, **{k: v for k, v in run.meta.items() if isinstance(v, (str, int, float, bool))}}
+            own = Trace(text, run_id=run.id, labels=labels)
+            self.traces[run.id] = _TraceLink(own, own.root, owned=True, opened=False, role=role)
+            own.save(self.trace_path(run.id))
+            return
+        opened = step is None
+        if step is None:
+            step = trace.open("assign", role or name, f"run of {name}", agent=name, data={"assigned": text})
+        trace.update(step, run_id=run.id)
+        self.traces[run.id] = _TraceLink(trace, step, owned=False, opened=opened, role=role)
+
+    def trace_of(self, run_id: str) -> Trace | None:
+        link = self.traces.get(run_id)
+        if link is not None:
+            return link.trace
+        path = self.trace_path(run_id)
+        return Trace.load(path) if len(run_id) == 32 and run_id.isalnum() and path.exists() else None
+
+    def _trace_link(self, run: RunRecord) -> _TraceLink | None:
+        link = self.traces.get(run.id)
+        if link is None and run.status not in TERMINAL and self.trace_path(run.id).exists():  # picked up after a restart
+            try:
+                own = Trace.load(self.trace_path(run.id))
+                link = self.traces[run.id] = _TraceLink(own, own.root, owned=True, opened=False, role=None)
+            except (OSError, ValueError, KeyError, TypeError):
+                log.exception("trace: cannot read %s", self.trace_path(run.id))
+        return link
+
+    def _trace_save(self, run: RunRecord, *, waiting: bool = False) -> None:
+        link = self.traces.get(run.id)
+        if link is None or not link.owned:
+            return
+        if waiting:
+            link.trace.status = "waiting"
+        try:
+            link.trace.save(self.trace_path(run.id))
+        except OSError:
+            log.exception("trace: cannot save")
+
+    def _trace_end(self, run: RunRecord, status: str, reason: str | None) -> None:
+        link = self.traces.pop(run.id, None)
+        if link is None:
+            return
+        try:
+            kind, outcome = TRACE_END.get(status, ("done", "stopped"))
+            role = link.role or self.agent.spec.name
+            data = {"run_id": run.id, "run_status": status, "reason": reason, "answer": run.output}
+            if link.owned:
+                link.trace.add(kind, role, "Done" if outcome == "done" else f"Ended: {status}", status=outcome,
+                               agent=self.agent.spec.name, data=data)
+                link.trace.finish(outcome, {"turns": run.turns, "steps": run.steps,
+                                            "spend_usd": round(run.spend_usd, 6), "reason": reason})
+                link.trace.save(self.trace_path(run.id))
+            elif link.opened:
+                link.trace.close(link.step, status="ok" if status == "done" else "error",
+                                 data={"run_status": status, "reason": reason, "output": run.output})
+            else:
+                link.trace.update(link.step, run_status=status, run_reason=reason)
+        except Exception:  # noqa: BLE001 - the trace must never change how a run ends
+            log.exception("trace: closing failed")
+
     def _get(self, run_id: str) -> RunRecord:
         run = self.store.get(run_id)
         if run is None:
@@ -193,10 +284,13 @@ class Runner:
     def _context(self, run: RunRecord) -> RunContext:
         ctx = self.contexts.get(run.id)
         if ctx is None:
-            telemetry = Telemetry(run.id, run.agent, self.agent.sinks_for())
+            telemetry = Telemetry(run.id, run.agent, [*self.agent.sinks_for(), *self.run_sinks.get(run.id, ())])
             telemetry.seq = len(self.store.event_log(run.id))
             ctx = RunContext(spec=self.agent.spec, run=run, telemetry=telemetry, authorizer=self.agent.authorizer,
                              save=self.store.save, killed=lambda: self.kill_reason, allowances=self.store)
+            link = self._trace_link(run)
+            if link is not None:
+                ctx.trace, ctx.trace_step, ctx.trace_role = link.trace, link.step, link.role
             self.contexts[run.id] = ctx
         return ctx
 
@@ -212,6 +306,8 @@ class Runner:
         self.store.save(run)
         ctx.telemetry.emit("run.end", status=status, reason=reason, turns=run.turns, steps=run.steps, tokens_in=run.tokens_in,
                            tokens_out=run.tokens_out, spend_usd=round(run.spend_usd, 6), active_seconds=round(run.active_seconds, 3))
+        self._trace_end(run, status, reason)
+        self.run_sinks.pop(run.id, None)
         self.contexts.pop(run.id, None)
 
     def _pause(self, ctx: RunContext, reason: str) -> None:
@@ -220,6 +316,7 @@ class Runner:
         run.status, run.stop_reason, run.next_turn_at = "paused", reason, None
         self.store.save(run)
         ctx.telemetry.emit("run.paused", reason=reason, failures=run.failures)
+        self._trace_save(run, waiting=True)
         self.contexts.pop(run.id, None)
         hook = self.agent.on_pause
         if hook:
@@ -230,6 +327,9 @@ class Runner:
 
     async def _drive(self, run: RunRecord, text: str | None, command: Any, wait_first: bool = False) -> None:
         ctx = self._context(run)
+        link = self.traces.get(run.id)
+        if link is not None and link.owned:
+            link.trace.status = "running"
         try:
             if wait_first:
                 await self._idle(ctx)
@@ -389,8 +489,8 @@ class Runner:
     def _plan_model(self) -> Any:
         agent, name = self.agent, self.agent.spec.plan.model
         if name:
-            return resolve_model(name, agent.models)
-        return agent.model if agent.model is not None else resolve_model(agent.spec.model, agent.models)
+            return resolve_model(name, agent.models, agent.spec.endpoint)
+        return agent.model if agent.model is not None else resolve_model(agent.spec.model, agent.models, agent.spec.endpoint)
 
     def _plan_event(self, ctx: RunContext, kind: str, **extra: Any) -> None:
         plan = ctx.run.plan
@@ -428,6 +528,8 @@ class Runner:
         self.store.save(run)
         ctx.telemetry.emit("approval.requested", id=item.id, tool=item.tool, permissions=[],
                            args_preview=item.args_preview if ctx.capture != "metadata" else None)
+        self._trace_plan(ctx, "waiting")
+        self._trace_save(run, waiting=True)
         self.contexts.pop(run.id, None)
 
     def _approved(self, ctx: RunContext, *, by: str | None) -> str:
@@ -438,7 +540,20 @@ class Runner:
             run.graph_thread = f"{run.thread_id}~plan-{run.id}"
         self.store.save(run)
         self._plan_event(ctx, "plan.approved", by=by)
+        self._trace_plan(ctx, "ok", by=by)
         return plan_message(run.input or "", run.plan, run.brief)
+
+    def _trace_plan(self, ctx: RunContext, status: str, by: str | None = None) -> None:
+        plan = ctx.run.plan
+        if ctx.trace is None or plan is None:
+            return
+        try:
+            ctx.trace.add("plan", ctx.trace_role or self.agent.spec.name, plan.title or "Plan", status=status,
+                          parent=ctx.trace_step, agent=self.agent.spec.name,
+                          data={"steps": plan.steps, "risks": plan.risks, "source": plan.source, "by": by,
+                                "revisions": plan.revisions})
+        except Exception:  # noqa: BLE001
+            log.exception("trace: plan step failed")
 
     async def _answer_plan(self, run: RunRecord, decision: str, *, by: str | None, note: str | None,
                            steps: list[str] | None) -> RunRecord:
@@ -500,7 +615,7 @@ class Runner:
             graph = build_graph(ctx, tools=tools, base_dir=agent.base_dir, model=agent.model, models=agent.models, checkpointer=saver,
                                 extra_tools=[self._goal_tool(ctx)] if offer_goal else [],
                                 system_note=self._system_note(ctx, offer_goal), state_dir=agent.state_dir,
-                                extensions=agent.middleware)
+                                extensions=agent.middleware, workspace=agent.workspace)
             state = await graph.aget_state(config)
             message_id = f"{run.id}-turn-{run.turns}"
             seen = any(getattr(m, "id", None) == message_id for m in (state.values or {}).get("messages", []))
@@ -535,12 +650,13 @@ class Runner:
         pending = [i for i in (state.interrupts or ()) if isinstance(i.value, dict) and i.value.get("kind") == "approval"]
         if pending:
             run.approvals = [Approval(id=i.value["id"], interrupt_id=i.id, tool=i.value["tool"], args_preview=i.value.get("args_preview", ""),
-                                      permissions=i.value.get("permissions", [])) for i in pending]
+                                      args=i.value.get("args"), permissions=i.value.get("permissions", [])) for i in pending]
             run.status = "waiting_approval"
             self.store.save(run)
             for item in run.approvals:
                 ctx.telemetry.emit("approval.requested", id=item.id, tool=item.tool, permissions=item.permissions,
                                    args_preview=item.args_preview if ctx.capture != "metadata" else None)
+            self._trace_save(run, waiting=True)
             self.contexts.pop(run.id, None)
             return "interrupted"
         messages = (state.values or {}).get("messages", [])

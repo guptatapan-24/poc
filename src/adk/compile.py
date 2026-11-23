@@ -61,8 +61,14 @@ def _memory_copy(file: Path, target: Path) -> Path:
     return target
 
 
-def _backend(spec: Any, base: Path, mounts: Path | None = None) -> tuple[Any, list[str], list[str], list[str]]:
-    """Files live in the graph's own state (checkpointed, not on disk). Skills, knowledge and memory are read-only mounts.
+#: With a workspace, what deepagents offloads (big tool results, old history) goes here, in graph state, never on disk.
+SCRATCH = "/.adk_scratch/"
+
+
+def _backend(spec: Any, base: Path, mounts: Path | None = None,
+             workspace: Path | None = None) -> tuple[Any, list[str], list[str], list[str]]:
+    """Files live in the graph's own state (checkpointed, not on disk), or, with a `workspace`, in that directory on disk
+    (virtual mode: no path escapes it; `/.git/` is never written). Skills, knowledge and memory are read-only mounts.
 
     Skills and knowledge mount whole directories, by design. Memory entries are files: each is copied alone into its own
     directory under `mounts`, never the file's parent directory."""
@@ -86,21 +92,29 @@ def _backend(spec: Any, base: Path, mounts: Path | None = None) -> tuple[Any, li
         file = _resolve(path, base)
         mount(f"/memory/{i}/", _memory_copy(file, mounts / "memory" / str(i)), "memory")  # type: ignore[operator]
         memory.append(f"/memory/{i}/{file.name}")
+    if workspace is not None:
+        if not Path(workspace).is_dir():
+            raise ConfigError(f"workspace directory not found: {workspace}")
+        routes[SCRATCH] = StateBackend()
+        backend = CompositeBackend(default=FilesystemBackend(root_dir=Path(workspace), virtual_mode=True), routes=routes,
+                                   artifacts_root=SCRATCH.rstrip("/"))
+        return backend, skills, memory, [*read_only, "/.git", "/.git/**"]
     backend = CompositeBackend(default=StateBackend(), routes=routes) if routes else StateBackend()
     return backend, skills, memory, read_only
 
 
 def build_graph(ctx: RunContext, *, tools: list[BaseTool], base_dir: Path, model: Any, models: dict[str, Any] | None,
                 checkpointer: Any, extra_tools: list[BaseTool] = (), system_note: str = "",
-                state_dir: Path | None = None, extensions: list[Any] = ()) -> Any:
+                state_dir: Path | None = None, extensions: list[Any] = (), workspace: Path | None = None) -> Any:
     spec = ctx.spec
-    main_model = model if model is not None else resolve_model(spec.model, models)
-    backend, skills, memory, read_only = _backend(spec, base_dir, state_dir / "mounts" if state_dir else None)
+    main_model = model if model is not None else resolve_model(spec.model, models, spec.endpoint)
+    backend, skills, memory, read_only = _backend(spec, base_dir, state_dir / "mounts" if state_dir else None, workspace)
     prompt = spec.prompt
     if spec.knowledge:
         prompt += "\n\nReference documents are under /knowledge/. Read them with your file tools when they help."
     if system_note:
         prompt += "\n\n" + system_note
+    lean_prompt = None if spec.surface.builtin_prompt else prompt
     sub_stack = stack(ctx, main=False, extensions=extensions)
 
     # An explicit general-purpose entry: the one deepagents adds by itself would not get our middleware
@@ -114,7 +128,7 @@ def build_graph(ctx: RunContext, *, tools: list[BaseTool], base_dir: Path, model
             raise ConfigError(f"subagent {sub.name} lists tools that do not exist: {', '.join(unknown)}")
         entry: dict[str, Any] = {"name": sub.name, "description": sub.description, "system_prompt": sub.prompt,
                                  "middleware": sub_stack, "tools": tools if sub.tools is None else [by_name[n] for n in sub.tools]}
-        entry["model"] = resolve_model(sub.model, models) if sub.model else main_model
+        entry["model"] = resolve_model(sub.model, models, spec.endpoint) if sub.model else main_model
         if sub.skills:
             entry["skills"] = skills
         subagents.append(entry)
@@ -123,7 +137,7 @@ def build_graph(ctx: RunContext, *, tools: list[BaseTool], base_dir: Path, model
         model=main_model,
         tools=[*tools, *extra_tools],
         system_prompt=prompt,
-        middleware=stack(ctx, main=True, extensions=extensions),
+        middleware=stack(ctx, main=True, extensions=extensions, prompt=lean_prompt),
         subagents=subagents,
         skills=skills or None,
         memory=memory or None,

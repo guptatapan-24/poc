@@ -52,7 +52,8 @@ def test_docs_cover_every_setting():
     from adk import spec as s
 
     text = (EXAMPLES.parent / "docs" / "spec.md").read_text() + (EXAMPLES.parent / "docs" / "auth.md").read_text()
-    for model in (s.AgentSpec, s.Limits, s.Trigger, s.McpServer, s.Subagent, s.AuthSpec, s.TelemetrySpec, s.PlanSpec):
+    for model in (s.AgentSpec, s.Limits, s.Trigger, s.McpServer, s.Subagent, s.AuthSpec, s.TelemetrySpec, s.PlanSpec,
+                  s.SurfaceSpec, s.Endpoint):
         for field in model.model_fields:
             assert f"`{field}`" in text or f"{field} =" in text, f"{model.__name__}.{field} is not documented"
 

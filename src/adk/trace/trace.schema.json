@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "adk.trace/1",
+  "title": "ADK run trace, version 1",
+  "description": "Trace.to_dict(): one run (or one orchestrated task of many runs) as a tree of steps. Every string is redacted and truncated before it is stored.",
+  "type": "object",
+  "required": ["schema", "version", "run_id", "labels", "request", "started", "ended", "status", "summary", "steps"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"const": "adk.trace"},
+    "version": {"const": 1},
+    "run_id": {"type": "string"},
+    "labels": {"type": "object", "description": "The product's own labels, e.g. what kind of task this was."},
+    "request": {"type": "string", "description": "What was asked, redacted."},
+    "started": {"type": "number", "description": "Unix seconds."},
+    "ended": {"type": ["number", "null"], "description": "Unix seconds; null while the run goes on."},
+    "status": {"$ref": "#/$defs/status", "description": "The honest outcome: never done when a check or a verdict failed."},
+    "summary": {
+      "type": "object",
+      "description": "Filled at the end. Always tokens, by_role and by_part; an orchestrator adds its own (rounds, verdicts...).",
+      "properties": {
+        "tokens": {
+          "type": "object",
+          "properties": {"calls": {"type": "integer"}, "in": {"type": "integer"}, "out": {"type": "integer"},
+                         "cached": {"type": "integer"}}
+        },
+        "by_role": {"type": "object", "additionalProperties": {"type": "object"}},
+        "by_part": {"type": "object", "additionalProperties": {"type": "integer"}},
+        "rounds": {"type": "integer"},
+        "verdicts": {"type": "object", "additionalProperties": {"type": "string"}}
+      }
+    },
+    "steps": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/step"},
+              "description": "In creation order. The first step is the root (kind task); every other step has a parent."}
+  },
+  "$defs": {
+    "status": {
+      "enum": ["running", "ok", "error", "denied", "pass", "fail", "approve", "changes", "unknown", "done", "not_done",
+               "stopped", "cancelled", "waiting"]
+    },
+    "step": {
+      "type": "object",
+      "required": ["id", "parent", "role", "kind", "title", "start", "end", "status", "agent", "group", "tokens",
+                   "parts", "data"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "pattern": "^s[0-9]+$"},
+        "parent": {"type": ["string", "null"]},
+        "role": {"type": "string", "description": "Who took the step: person, a role name, or the agent's name."},
+        "agent": {"type": ["string", "null"], "description": "The ADK agent (spec name), when one took the step."},
+        "kind": {
+          "enum": ["task", "context", "plan", "assign", "model", "tool", "edit", "test", "review", "verdict", "loop",
+                   "done", "error"]
+        },
+        "title": {"type": "string", "maxLength": 400},
+        "start": {"type": "number"},
+        "end": {"type": ["number", "null"]},
+        "status": {"$ref": "#/$defs/status"},
+        "group": {"type": ["string", "null"], "description": "Steps of one parallel group share it."},
+        "tokens": {
+          "type": "object",
+          "properties": {"in": {"type": "integer"}, "out": {"type": "integer"}, "cached": {"type": "integer"}},
+          "required": ["in", "out", "cached"]
+        },
+        "parts": {
+          "type": "object",
+          "description": "Input tokens by part (system, skills, memory, tools, task, context, history, tool_outputs): estimated from characters and scaled to the provider's real input total.",
+          "additionalProperties": {"type": "integer"}
+        },
+        "data": {
+          "type": "object",
+          "description": "Kind-specific, all optional. model: model, reply, tool_calls, messages, purpose. tool/edit: tool, args, result, files, reason. assign: assigned, output, round, run_id, run_status. test: command, exit_code, output, passed. verdict: verdict, evidence/findings, round. loop: back_to, findings. done: answer, files, diff. plan: steps, parallel."
+        }
+      }
+    }
+  }
+}

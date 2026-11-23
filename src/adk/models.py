@@ -41,10 +41,41 @@ def resolve_id(name: str) -> str:
     return f"{_provider_with_key() or 'openai'}:{name}"
 
 
-def resolve_model(name: str, overrides: dict[str, Any] | None = None) -> Any:
-    """`overrides` wins, by the spec's string: how tests and hosts inject a model object."""
+def _from_endpoint(name: str, endpoint: Any) -> Any:
+    """A model on the agent's own endpoint: the tier or name, the key and base URL read from the env vars it names."""
+    if name.startswith("scripted:"):
+        return resolve_model(name)
+    model = endpoint.tiers.get(name)
+    if model is None and name in TIERS:
+        chosen = os.environ.get(f"ADK_MODEL_{name.upper()}") or os.environ.get("ADK_MODEL")
+        if not chosen:
+            raise ConfigError(f"Tier {name!r} has no model on this agent's endpoint: add it to endpoint.tiers.")
+        model = chosen.partition(":")[2] or chosen
+    model = model or name.partition(":")[2] or name
+    key = os.environ.get(endpoint.api_key_env)
+    if not key:
+        raise ConfigError(f"This agent's endpoint needs the env var {endpoint.api_key_env} (its API key).")
+    kwargs: dict[str, Any] = {"max_retries": 0, "api_key": key}
+    base = os.environ.get(endpoint.base_url_env) if endpoint.base_url_env else None
+    if endpoint.base_url_env and not base:
+        raise ConfigError(f"This agent's endpoint needs the env var {endpoint.base_url_env} (its base URL).")
+    if endpoint.provider == "openai":
+        kwargs |= {"use_responses_api": False, "include_response_headers": True}
+    if base:
+        kwargs["base_url"] = base
+    try:
+        return init_chat_model(f"{endpoint.provider}:{model}", **kwargs)
+    except (ImportError, ValueError) as e:
+        raise ConfigError(f"Cannot build model {endpoint.provider}:{model}: {e}") from e
+
+
+def resolve_model(name: str, overrides: dict[str, Any] | None = None, endpoint: Any = None) -> Any:
+    """`overrides` wins, by the spec's string: how tests and hosts inject a model object. With an `endpoint` (the
+    spec's), the model is built on that endpoint instead of the process-wide provider variables."""
     if overrides and name in overrides:
         return overrides[name]
+    if endpoint is not None:
+        return _from_endpoint(name, endpoint)
     model_id = resolve_id(name)
     provider, _, model = model_id.partition(":")
     if provider == "scripted":  # the offline model: `scripted:first reply|second reply`, so a CLI run needs no key

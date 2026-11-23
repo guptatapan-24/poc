@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 #: every tool call inside the sub-agent goes through the same enforcement.
 BUILTIN_TOOLS: dict[str, str | None] = {
     "ls": "fs:read", "read_file": "fs:read", "glob": "fs:read", "grep": "fs:read",
-    "write_file": "fs:write", "edit_file": "fs:write", "execute": "shell:execute", "task": None,
+    "write_file": "fs:write", "edit_file": "fs:write", "delete": "fs:write", "execute": "shell:execute", "task": None,
 }
 INTERNAL_TOOLS = {"goal_done"}
 #: A host's decider is asked this at the start of every turn: can this run go on at all?

@@ -30,6 +30,9 @@ class Agent:
     A product built on ADK extends it here, without forking: `middleware` (instances, or `factory(ctx, main)` called
     every turn; see `adk.middleware.extension_middleware`) and `pitfalls_from` (`fn(run) -> list[str]`, lessons added
     to the prompt). A run's `meta` carries the product's own labels to its middleware.
+
+    `workspace`: a directory on disk the built-in file tools work in (virtual mode: no path escapes it, `/.git/` is
+    never written), instead of files kept in the graph's state.
     """
 
     def __init__(self, spec: AgentSpec | dict[str, Any] | None = None, *, tools: Iterable[Any] = (), model: Any = None,
@@ -37,7 +40,8 @@ class Agent:
                  decider: PolicyDecider | None = None, sinks: Iterable[TelemetrySink] = (),
                  on_pause: Callable[[RunRecord, str], None] | None = None, state_dir: str | Path | None = None,
                  base_dir: str | Path | None = None, http: Any = None, middleware: Iterable[Any] = (),
-                 pitfalls_from: Callable[[RunRecord], Iterable[str]] | None = None, **fields: Any) -> None:
+                 pitfalls_from: Callable[[RunRecord], Iterable[str]] | None = None,
+                 workspace: str | Path | None = None, **fields: Any) -> None:
         if isinstance(spec, AgentSpec):
             if fields:
                 raise ConfigError(f"Pass either a spec or fields, not both: {', '.join(fields)}")
@@ -55,6 +59,9 @@ class Agent:
             raise ConfigError("middleware entries are AgentMiddleware instances or factory(ctx, main) callables.")
         self.pitfalls_from = pitfalls_from
         self.base_dir = Path(base_dir) if base_dir else Path.cwd()
+        self.workspace = Path(workspace).resolve() if workspace else None
+        if self.workspace is not None and not self.workspace.is_dir():
+            raise ConfigError(f"workspace directory not found: {self.workspace}")
         self.state_dir = Path(state_dir) if state_dir else Path.cwd() / ".adk" / self.spec.name
         self.extra_sinks = list(sinks)
         pmap = self.spec.permission_map
@@ -80,15 +87,17 @@ class Agent:
 
     # ---- running, from sync code ------------------------------------------------------------------------
     def run(self, text: str, *, user: Any = None, thread_id: str | None = None, continuous: bool | None = None,
-            brief: str | None = None, plan: bool | None = None, meta: dict[str, Any] | None = None) -> RunRecord:
+            brief: str | None = None, plan: bool | None = None, meta: dict[str, Any] | None = None,
+            **options: Any) -> RunRecord:
         """Runs until the run ends, or needs an approval or a person. `.output` holds the reply.
 
         `user`: a bearer token (the human on whose behalf this runs; none means autonomous). With auth "none", an
         `Identity` is accepted too, for development. `plan` overrides `plan.enabled` for this run, `brief` is background
         for the plan and the work, `meta` the host's own labels. In async code use `await agent.arun(...)`.
+        `options` are those of `arun`: trace, trace_step, trace_role, sinks, secrets.
         """
         return asyncio.run(self.arun(text, user=user, thread_id=thread_id, continuous=continuous, brief=brief, plan=plan,
-                                     meta=meta))
+                                     meta=meta, **options))
 
     def approve(self, run_id: str, approval_id: str, decision: str = "approve", *, by: str | None = None, note: str | None = None,
                 plan: list[str] | None = None) -> RunRecord:
@@ -123,9 +132,15 @@ class Agent:
 
     async def arun(self, text: str, *, user: Any = None, thread_id: str | None = None, continuous: bool | None = None,
                    run_id: str | None = None, brief: str | None = None, plan: bool | None = None,
-                   meta: dict[str, Any] | None = None) -> RunRecord:
+                   meta: dict[str, Any] | None = None, trace: Any = None, trace_step: str | None = None,
+                   trace_role: str | None = None, sinks: Iterable[TelemetrySink] = (),
+                   secrets: Iterable[str] = ()) -> RunRecord:
+        """See `run`. `trace` (an `adk.trace.Trace`): record into the host's trace, under `trace_step` (else a new
+        `assign` step) as `trace_role`; without one the run keeps its own (`agent.trace(run_id)`). `sinks`: telemetry
+        sinks for this run only. `secrets`: values masked everywhere from now on (redaction, process-wide)."""
         run = await self.runner.start(text, await self.principal_for(user), thread_id=thread_id, continuous=continuous,
-                                      run_id=run_id, brief=brief, plan=plan, meta=meta)
+                                      run_id=run_id, brief=brief, plan=plan, meta=meta, trace=trace,
+                                      trace_step=trace_step, trace_role=trace_role, sinks=sinks, secrets=secrets)
         return await self.runner.wait(run.id)
 
     async def aapprove(self, run_id: str, approval_id: str, decision: str = "approve", *, by: str | None = None, note: str | None = None,
@@ -143,6 +158,11 @@ class Agent:
 
     def events(self, run_id: str) -> list[dict[str, Any]]:
         return self.store.event_log(run_id)
+
+    def trace(self, run_id: str) -> Any:
+        """The run's own trace (`adk.trace.Trace`), live or from `<state_dir>/runs/<id>.trace.json`; None for a run that
+        recorded into a host's trace, or an unknown run."""
+        return self.runner.trace_of(run_id)
 
     # ---- control ----------------------------------------------------------------------------------------
     def revoke(self, identity_id: str) -> None:

@@ -37,6 +37,8 @@ class Approval(BaseModel):
     interrupt_id: str
     tool: str
     args_preview: str = ""
+    args: dict[str, Any] | None = Field(None, description="The full arguments, redacted (long strings cut), so the "
+                                                           "person sees what they approve.")
     permissions: list[str] = Field(default_factory=list)
     decision: Literal["approve", "reject", "always"] | None = None
     by: str | None = None
@@ -112,6 +114,9 @@ class RunContext:
     base_steps: int = 0
     base_spend: float = 0.0
     base_seconds: float = 0.0
+    trace: Any = None               # adk.trace.Trace this run records into, if any
+    trace_step: str | None = None   # the step model and tool steps of this run go under
+    trace_role: str | None = None   # the role shown on them (default: the agent's name)
 
     def __post_init__(self) -> None:
         self.capture = self.spec.telemetry.capture

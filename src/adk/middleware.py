@@ -8,20 +8,26 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import logging
+import posixpath
 import re
 import time
 from typing import Any, Iterable
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command, interrupt
 
-from .authz import declared_approval, normalize
+from .authz import INTERNAL_TOOLS, declared_approval, normalize
 from .context import RunContext
 from .errors import LimitExceeded, RunPaused, RunStopped
 from .redaction import redact_text
 from .telemetry import CHARS_PER_TOKEN, preview, text_of
+from .trace import EDIT_TOOLS, clean, files_of
+
+log = logging.getLogger("adk")
+APPROVAL_ARG_CHARS = 20_000  # one string of an approval's full arguments
 
 NEVER_CATCH = (RunStopped, LimitExceeded, RunPaused, GraphBubbleUp)
 RETRYABLE_NAMES = re.compile(
@@ -171,6 +177,106 @@ class ContextGuard(AgentMiddleware):
         return {"messages": stubbed}
 
 
+def trace_refusal(ctx: RunContext, tool: str, args: dict[str, Any], reason: str) -> None:
+    """A tool call that never ran (refused, not offered, a person said no) as a `denied` step of the run's trace."""
+    if ctx.trace is None:
+        return
+    try:
+        ctx.trace.add("tool", ctx.trace_role or ctx.spec.name, f"{tool} denied", status="denied", parent=ctx.trace_step,
+                      agent=ctx.spec.name, data={"tool": tool, "args": args, "reason": reason})
+    except Exception:  # noqa: BLE001 - the trace must never break a run
+        log.exception("trace: refusal step failed")
+
+
+def writes_file(ctx: RunContext, name: str, tool_object: Any = None) -> bool:
+    """Does this tool write the file named by its `file_path` / `path` argument? Built-in file writers, tools listed in
+    `surface.write_tools`, and tools whose metadata says `adk_writes`."""
+    meta = getattr(tool_object, "metadata", None) or {}
+    return name in EDIT_TOOLS or name in ctx.spec.surface.write_tools or bool(meta.get("adk_writes"))
+
+
+def _norm_path(path: str) -> str:
+    path = posixpath.normpath("/" + path.replace("\\", "/").lstrip("/"))
+    return "/" if path == "//" else path
+
+
+def path_writable(path: str, patterns: list[str]) -> bool:
+    """`path` (as the tool got it) matches one of `patterns` ('/tests/**', '**/test_*.py'); `..` cannot escape."""
+    norm = _norm_path(path)
+    return any(fnmatch.fnmatchcase(norm, p if p.startswith(("/", "*")) else "/" + p) for p in patterns)
+
+
+def _tool_name(t: Any) -> str:
+    if isinstance(t, dict):
+        return str(t.get("function", {}).get("name") or t.get("name") or "")
+    return str(getattr(t, "name", ""))
+
+
+def _described(t: Any, text: str) -> Any:
+    if isinstance(t, dict):
+        if "function" in t:
+            return {**t, "function": {**t["function"], "description": text}}
+        return {**t, "description": text}
+    try:
+        return t.model_copy(update={"description": text})
+    except Exception:  # noqa: BLE001 - a tool that cannot be copied keeps its own description
+        return t
+
+
+class ToolSurface(AgentMiddleware):
+    """`[surface]`: only the allowed tools are offered and run, writes only where `writable` says, and (main agent,
+    `builtin_prompt = false`) the agent's own prompt instead of deepagents' base prompt and sections.
+
+    It rewrites the request sent to the model, never the run's state. The tool list keeps the allow-list's order, and
+    the prompt does not change within a run, so the provider's prompt cache keeps hitting."""
+
+    def __init__(self, ctx: RunContext, *, prompt: str | None = None) -> None:
+        super().__init__()
+        self.ctx = ctx
+        self.prompt = prompt
+
+    def offered(self, name: str) -> bool:
+        allowed = self.ctx.spec.surface.offered
+        return allowed is None or name in allowed or name in INTERNAL_TOOLS
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        surface = self.ctx.spec.surface
+        updates: dict[str, Any] = {}
+        if surface.offered is not None or surface.descriptions:
+            by_name = {_tool_name(t): t for t in request.tools or []}
+            order = [*surface.offered, *(n for n in by_name if n in INTERNAL_TOOLS)] if surface.offered is not None \
+                else list(by_name)
+            updates["tools"] = [_described(by_name[n], surface.descriptions[n]) if n in surface.descriptions
+                                else by_name[n] for n in dict.fromkeys(order) if n in by_name]
+        if self.prompt is not None:
+            updates["system_message"] = SystemMessage(content=self.prompt)
+        return await handler(request.override(**updates) if updates else request)
+
+    def refuse(self, call: dict[str, Any], name: str, why: str, message: str) -> ToolMessage:
+        args = dict(call.get("args") or {})
+        self.ctx.telemetry.emit("tool.call", tool=name, call_id=call.get("id"), status="denied", reason=why)
+        trace_refusal(self.ctx, name, args, why)
+        return ToolMessage(content=message, tool_call_id=str(call.get("id") or ""), name=name, status="error")
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        call = request.tool_call
+        name = str(call.get("name") or "?")
+        surface = self.ctx.spec.surface
+        if not self.offered(name):
+            return self.refuse(call, name, "not_offered", f"`{name}` is not one of your tools. Use the tools you have.")
+        if surface.writable is not None:
+            if name == "execute":  # a shell writes anywhere: not with a write allow-list
+                return self.refuse(call, name, "not_writable", "You may not run shell commands that can write files.")
+            if writes_file(self.ctx, name, getattr(request, "tool", None)):
+                paths = files_of(dict(call.get("args") or {}))
+                bad = [p for p in paths if not path_writable(p, surface.writable)]
+                if not paths or bad:
+                    where = ", ".join(surface.writable) or "nowhere"
+                    return self.refuse(call, name, "not_writable",
+                                       f"You may not write {', '.join(bad) or 'that file'}. You may write only: {where}.")
+        return await handler(request)
+
+
 class Redaction(AgentMiddleware):
     """Secret shapes in a tool's output never reach the model."""
 
@@ -200,6 +306,7 @@ class Authz(AgentMiddleware):
         if decision.allow:
             return await handler(request)
         ctx.telemetry.emit("tool.call", tool=name, call_id=call.get("id"), status="denied", reason=decision.reason)
+        trace_refusal(ctx, name, dict(call.get("args") or {}), decision.reason)
         return ToolMessage(content=f"Permission denied for `{name}` ({decision.reason}). Do not try to work around it; "
                                    "tell the person what you could not do.",
                            tool_call_id=str(call.get("id") or ""), name=name, status="error")
@@ -244,7 +351,8 @@ class Approvals(AgentMiddleware):
             self.ctx.telemetry.emit("approval.remembered", tool=name, call_id=call.get("id"))
             return await handler(request)
         answer = interrupt({"kind": "approval", "id": str(call.get("id") or ""), "tool": name,
-                            "args_preview": preview(call.get("args") or {}), "permissions": hits})
+                            "args_preview": preview(call.get("args") or {}),
+                            "args": clean(dict(call.get("args") or {}), APPROVAL_ARG_CHARS), "permissions": hits})
         decision = (answer or {}).get("decision") if isinstance(answer, dict) else answer
         self.ctx.telemetry.emit("approval.answered", tool=name, call_id=call.get("id"), decision=decision,
                                 by=(answer or {}).get("by") if isinstance(answer, dict) else None)
@@ -253,6 +361,7 @@ class Approvals(AgentMiddleware):
         if decision in ("approve", "always"):
             return await handler(request)
         note = (answer or {}).get("note") if isinstance(answer, dict) else None
+        trace_refusal(self.ctx, name, dict(call.get("args") or {}), f"rejected by a person{': ' + note if note else ''}")
         return ToolMessage(content=f"A person said no: `{name}` was not run." + (f" They said: {note}" if note else "")
                            + " Carry on without it.", tool_call_id=str(call.get("id") or ""), name=name, status="error")
 
@@ -273,6 +382,29 @@ class ToolTelemetry(AgentMiddleware):
         info = self.ctx.authorizer.tools.get(name)
         return info.source if info else "builtin"
 
+    def _trace_open(self, name: str, args: dict[str, Any], tool_object: Any) -> str | None:
+        ctx = self.ctx
+        if ctx.trace is None:
+            return None
+        writes = writes_file(ctx, name, tool_object)
+        data: dict[str, Any] = {"tool": name, "args": args, "source": self.source(name, args)}
+        if writes and files_of(args):
+            data["files"] = files_of(args)
+        try:
+            return ctx.trace.open("edit" if writes else "tool", ctx.trace_role or ctx.spec.name, name,
+                                  parent=ctx.trace_step, agent=ctx.spec.name, data=data)
+        except Exception:  # noqa: BLE001 - the trace must never break a run
+            log.exception("trace: tool step failed")
+            return None
+
+    def _trace_close(self, sid: str | None, status: str, result: str) -> None:
+        if sid is None or self.ctx.trace is None:
+            return
+        try:
+            self.ctx.trace.close(sid, status="error" if status != "ok" else "ok", data={"result": result})
+        except Exception:  # noqa: BLE001
+            log.exception("trace: tool step failed")
+
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         ctx, call = self.ctx, request.tool_call
         name, args = str(call.get("name") or "?"), dict(call.get("args") or {})
@@ -285,13 +417,16 @@ class ToolTelemetry(AgentMiddleware):
             ctx.telemetry.emit("todo", count=len(todos), **({"items": items} if show else {}))
         ctx.telemetry.emit("tool.start", tool=name, call_id=call.get("id"), **({"args_preview": preview(args)} if show else {}))
         started = time.time()
+        sid = self._trace_open(name, args, getattr(request, "tool", None))
         try:
             result = await handler(request)
         except NEVER_CATCH:
+            self._trace_close(sid, "error", "stopped")
             raise
         except Exception as e:
             ctx.telemetry.emit("tool.call", tool=name, call_id=call.get("id"), source=self.source(name, args), status="error",
                                duration_ms=int((time.time() - started) * 1000), error=f"{type(e).__name__}: {e}"[:300])
+            self._trace_close(sid, "error", f"{type(e).__name__}: {e}")
             raise
         messages = tool_messages(result)
         text = "".join(text_of(m.content) for m in messages)
@@ -303,6 +438,7 @@ class ToolTelemetry(AgentMiddleware):
         if ctx.capture == "full":
             data["output"] = text[:FULL_OUTPUT_CHARS]
         ctx.telemetry.emit("tool.call", **data)
+        self._trace_close(sid, data["status"], text)
         if name == "task":
             ctx.telemetry.emit("subagent.end", subagent=args.get("subagent_type"), call_id=call.get("id"),
                                status=data["status"], size_chars=len(text))
@@ -408,11 +544,17 @@ class ParallelCap(AgentMiddleware):
                            tool_call_id=str(call.get("id") or ""), name="task", status="error")
 
 
-def stack(ctx: RunContext, *, main: bool, extensions: Iterable[Any] = ()) -> list[AgentMiddleware]:
-    """ADK's own stack, then what a host adds (see `extension_middleware`), innermost."""
+def stack(ctx: RunContext, *, main: bool, extensions: Iterable[Any] = (), prompt: str | None = None) -> list[AgentMiddleware]:
+    """ADK's own stack, then what a host adds (see `extension_middleware`), innermost. `prompt`: the main agent's
+    whole system prompt when `surface.builtin_prompt` is false."""
     cap = ctx.spec.limits.max_parallel_tasks
+    surface = ctx.spec.surface
+    lean = surface.offered is not None or surface.writable is not None or bool(surface.descriptions) or (
+        main and prompt is not None)
+    # the surface sits outside Authz: a tool the agent was never offered is refused before anything else
     # the cap sits before approvals and telemetry: a task that is not started asks nobody and is no sub-agent run
-    return [Limits(ctx, main=main), *([Inbox(ctx)] if main else []), ContextGuard(ctx), Redaction(), Authz(ctx),
+    return [Limits(ctx, main=main), *([Inbox(ctx)] if main else []), ContextGuard(ctx), Redaction(),
+            *([ToolSurface(ctx, prompt=prompt if main else None)] if lean else []), Authz(ctx),
             *([ParallelCap(ctx, cap)] if cap else []), Approvals(ctx), ToolTelemetry(ctx), SelfHeal(ctx),
             *extension_middleware(ctx, extensions, main=main)]
 

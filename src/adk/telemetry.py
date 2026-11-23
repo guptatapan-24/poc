@@ -116,6 +116,81 @@ def preview(value: Any) -> str:
     return text if len(text) <= PREVIEW_CHARS else text[:PREVIEW_CHARS] + "..."
 
 
+#: Tags a product wraps around context it puts into a message (found files, a repository map...), so that part is
+#: counted as `context` and not as the task. Extend the tuple with the product's own tag names.
+CONTEXT_TAGS: tuple[str, ...] = ("context", "context-pack")
+MODEL_TEXT_CHARS = 4000  # model.text with capture "preview"
+DELTA_FLUSH_CHARS = 80   # a streamed model.text delta is sent at a newline or this many characters
+
+
+def _context_chars(text: str) -> int:
+    total = 0
+    for tag in CONTEXT_TAGS:
+        for m in re.finditer(rf"<{re.escape(tag)}(?:\s[^>]*)?>.*?</{re.escape(tag)}>", text, re.S):
+            total += len(m.group(0))
+    return total
+
+
+def prompt_parts(messages: list[BaseMessage], tools: Any) -> dict[str, int]:
+    """Characters of one prompt by part: system, skills, memory, tools (schemas), task (the first person message),
+    context (tagged, see CONTEXT_TAGS), history (later messages and the model's own) and tool_outputs."""
+    out = dict.fromkeys(("system", "skills", "memory", "tools", "task", "context", "history", "tool_outputs"), 0)
+    first_human = True
+    for m in messages:
+        text = text_of(m.content)
+        if isinstance(m, SystemMessage):
+            skills = sum(len(x.group(0)) for x in _SKILLS.finditer(text))
+            memory = sum(len(x.group(0)) for x in _MEMORY.finditer(text))
+            out["skills"] += skills
+            out["memory"] += memory
+            out["system"] += max(0, len(text) - skills - memory)
+        elif m.type == "tool":
+            out["tool_outputs"] += len(text)
+        else:
+            context = _context_chars(text)
+            out["context"] += context
+            calls = getattr(m, "tool_calls", None) or []
+            rest = len(text) - context + (len(json.dumps(calls, default=str)) if calls else 0)
+            if m.type == "human" and first_human:
+                first_human = False
+                out["task"] += rest
+            else:
+                out["history"] += rest
+    if tools:
+        out["tools"] = len(json.dumps(tools, default=str))
+    return out
+
+
+def scale_parts(chars: dict[str, int], real_input: int) -> dict[str, int]:
+    """The chars/4 estimate scaled to the provider's real input total, so the parts add up to what was billed."""
+    est = {k: v / CHARS_PER_TOKEN for k, v in chars.items()}
+    total = sum(est.values())
+    if not real_input or not total:
+        return {k: int(round(v)) for k, v in est.items() if v}
+    out = {k: int(v * real_input / total) for k, v in est.items()}
+    out[max(out, key=lambda k: out[k])] += real_input - sum(out.values())  # the rounding remainder on the largest
+    return {k: v for k, v in out.items() if v}
+
+
+def usage_of(message: Any, llm_output: dict[str, Any] | None = None) -> dict[str, int]:
+    """input / output / cache-read / cache-write tokens of one reply, wherever the provider put them. A cache hit comes
+    from the standard usage details, else from the raw usage of OpenAI-compatible providers (`prompt_tokens_details.
+    cached_tokens`, or `prompt_cache_hit_tokens`)."""
+    usage = (getattr(message, "usage_metadata", None) or {})
+    details = usage.get("input_token_details") or {}
+    raw: dict[str, Any] = {}
+    for source in ((getattr(message, "response_metadata", None) or {}).get("token_usage"),
+                   (llm_output or {}).get("token_usage")):
+        if isinstance(source, dict):
+            raw = source
+            break
+    cached = (int(details.get("cache_read") or 0) or int(raw.get("prompt_cache_hit_tokens") or 0)
+              or int((raw.get("prompt_tokens_details") or {}).get("cached_tokens") or 0))
+    return {"input_tokens": int(usage.get("input_tokens") or raw.get("prompt_tokens") or 0),
+            "output_tokens": int(usage.get("output_tokens") or raw.get("completion_tokens") or 0),
+            "cache_read_tokens": cached, "cache_write_tokens": int(details.get("cache_creation") or 0)}
+
+
 def context_breakdown(messages: list[BaseMessage], tools: Any) -> dict[str, Any]:
     """Where the prompt's size goes, from what is really sent. An estimate: the provider only reports totals."""
     system = "".join(text_of(m.content) for m in messages if isinstance(m, SystemMessage))
@@ -152,38 +227,88 @@ class ModelCallRecorder(BaseCallbackHandler):
             "started": time.time(), "agent": meta.get("lc_agent_name") or self.ctx.spec.name, "summarizing": summarizing,
             "purpose": meta.get("adk_purpose") or ("summarization" if summarizing else "agent"),
             "context": context_breakdown(batch, params.get("tools")), "count": len(batch),
+            "parts": prompt_parts(batch, params.get("tools")),
+            "offered": [t.get("function", {}).get("name") or t.get("name") for t in params.get("tools") or []
+                        if isinstance(t, dict)],
             "prompt": [{"role": m.type, "content": text_of(m.content)} for m in batch] if self.ctx.capture == "full" else None,
+            "delta": "",
         }
         if summarizing:
             self.ctx.telemetry.emit("compaction", self.calls[run_id]["agent"], messages=len(batch))
+
+    def on_llm_new_token(self, token: str, *, run_id: UUID, **kwargs: Any) -> None:
+        """A provider that streams (the host built its model with streaming on): the text as it comes, as `model.text`
+        events with `delta: true`, sent at a newline or every DELTA_FLUSH_CHARS characters."""
+        call = self.calls.get(run_id)
+        if call is None or not token or not self._text_allowed():
+            return
+        call["delta"] += token if isinstance(token, str) else ""
+        if "\n" in token or len(call["delta"]) >= DELTA_FLUSH_CHARS:
+            self._flush(call)
+
+    def _text_allowed(self) -> bool:
+        """What the model says goes into events with capture "full", or when the spec asks for it (`model_text`)."""
+        telemetry = getattr(self.ctx.spec, "telemetry", None)
+        return self.ctx.capture == "full" or bool(getattr(telemetry, "model_text", False) and self.ctx.capture != "metadata")
+
+    def _flush(self, call: dict[str, Any]) -> None:
+        if call["delta"]:
+            self.ctx.telemetry.emit("model.text", call["agent"], delta=True, text=call["delta"])
+            call["delta"] = ""
 
     def on_llm_end(self, response: LLMResult, *, run_id: UUID, **kwargs: Any) -> None:
         call = self.calls.pop(run_id, None)
         if call is None:
             return
+        self._flush(call)
         generation = response.generations[0][0] if response.generations and response.generations[0] else None
         message = getattr(generation, "message", None)
-        usage = (getattr(message, "usage_metadata", None) or {})
-        details = usage.get("input_token_details") or {}
         meta = (getattr(message, "response_metadata", None) or {})
         model = meta.get("model_name") or meta.get("model") or "unknown"
-        tokens = {"input_tokens": int(usage.get("input_tokens") or 0), "output_tokens": int(usage.get("output_tokens") or 0),
-                  "cache_read_tokens": int(details.get("cache_read") or 0),
-                  "cache_write_tokens": int(details.get("cache_creation") or 0)}
+        tokens = usage_of(message, response.llm_output)
+        parts = scale_parts(call["parts"], tokens["input_tokens"])
         cost = self.ctx.price(model, tokens, meta)
         self.ctx.add_usage(tokens, cost)
         data: dict[str, Any] = {"model": model, **tokens, "cost_usd": cost,
                                 "latency_ms": int((time.time() - call["started"]) * 1000), "status": "ok",
-                                "messages": call["count"], "context": call["context"],
+                                "messages": call["count"], "context": call["context"], "parts": parts,
                                 "purpose": call["purpose"]}
+        reply = text_of(getattr(message, "content", ""))
         if call["prompt"] is not None:
             data["prompt"] = call["prompt"]
-            data["completion"] = text_of(getattr(message, "content", ""))
+            data["completion"] = reply
         self.ctx.telemetry.emit("model.call", call["agent"], **data)
+        if reply.strip():  # what the model said between tool calls, for a live view
+            self.ctx.telemetry.emit("model.text", call["agent"], delta=False, chars=len(reply), purpose=call["purpose"],
+                                    **({"text": reply if self.ctx.capture == "full" else reply[:MODEL_TEXT_CHARS]}
+                                       if self._text_allowed() else {}))
+        trace = getattr(self.ctx, "trace", None)
+        if trace is not None:
+            requested = [{"tool": c.get("name"), "args": c.get("args")} for c in getattr(message, "tool_calls", None) or []]
+            try:
+                trace.add("model", self.ctx.trace_role or call["agent"],
+                          f"model call ({tokens['input_tokens']}->{tokens['output_tokens']} tok)",
+                          parent=self.ctx.trace_step, agent=call["agent"], start=call["started"], end=time.time(),
+                          tokens={"in": tokens["input_tokens"], "out": tokens["output_tokens"],
+                                  "cached": tokens["cache_read_tokens"]}, parts=parts,
+                          data={"model": model, "purpose": call["purpose"], "messages": call["count"],
+                                "tools_offered": call["offered"], "reply": reply, "tool_calls": requested,
+                                "cost_usd": cost})
+            except Exception:  # noqa: BLE001 - the trace must never break a run
+                log.exception("trace: model step failed")
 
     def on_llm_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
         call = self.calls.pop(run_id, None)
         if call is None:
             return
-        self.ctx.telemetry.emit("model.call", call["agent"], status="error", error=f"{type(error).__name__}: {error}"[:300],
+        error_text = f"{type(error).__name__}: {error}"[:300]
+        self.ctx.telemetry.emit("model.call", call["agent"], status="error", error=error_text,
                                 latency_ms=int((time.time() - call["started"]) * 1000), context=call["context"])
+        trace = getattr(self.ctx, "trace", None)
+        if trace is not None:
+            try:
+                trace.add("model", self.ctx.trace_role or call["agent"], "model call failed", status="error",
+                          parent=self.ctx.trace_step, agent=call["agent"], start=call["started"], end=time.time(),
+                          data={"error": error_text, "purpose": call["purpose"]})
+            except Exception:  # noqa: BLE001
+                log.exception("trace: model step failed")

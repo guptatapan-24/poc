@@ -175,10 +175,42 @@ class PlanSpec(_Model):
     instructions: str = Field("", description="Added to the planner's prompt: what a good plan looks like here.")
 
 
+class SurfaceSpec(_Model):
+    """What the model is offered, for an agent that should cost only what it uses (a role in a team, for example).
+    The defaults change nothing."""
+
+    offered: list[str] | None = Field(
+        None, description="Allow-list of the tools the model sees, deepagents' built-ins included (ls, read_file, "
+                          "write_file, edit_file, delete, glob, grep, execute, write_todos, task). A tool not listed is "
+                          "neither offered nor run. None: every tool.")
+    builtin_prompt: bool = Field(True, description="false: the model gets this agent's prompt only, without deepagents' "
+                                                   "base prompt and its todo, file and sub-agent sections. Skills and "
+                                                   "memory are still added.")
+    writable: list[str] | None = Field(
+        None, description="Path patterns this agent may write ('/tests/**', '**/test_*.py'); every other write is "
+                          "refused. None: wherever its permissions allow.")
+    write_tools: list[str] = Field(default_factory=list, description="The product's own tools that write the file named "
+                                                                     "by their file_path or path argument.")
+    descriptions: dict[str, str] = Field(default_factory=dict, description="Shorter descriptions for offered tools, "
+                                                                           "by name.")
+
+
+class Endpoint(_Model):
+    """Where this agent's models are, instead of the process-wide OPENAI_* / ANTHROPIC_* variables. Values are env var
+    names, so no secret is ever in a spec."""
+
+    provider: Literal["openai", "anthropic"] = "openai"
+    base_url_env: str | None = Field(None, description="Env var holding the base URL (an OpenAI-compatible gateway).")
+    api_key_env: str = Field(description="Env var holding the API key.")
+    tiers: dict[str, str] = Field(default_factory=dict, description="Tier (high, mid, low) to model name here.")
+
+
 class TelemetrySpec(_Model):
     capture: Literal["metadata", "preview", "full"] = Field(
         "preview", description="'full' records prompts and needs the agent to hold telemetry:capture_full.")
     jsonl: str | None = Field(None, description="Append every event to this file.")
+    model_text: bool = Field(False, description="Put what the model says into `model.text` events (streamed when the "
+                                                "provider streams) below capture 'full' too, cut at 4,000 characters.")
     otel: bool = True
 
 
@@ -201,6 +233,8 @@ class AgentSpec(_Model):
     limits: Limits = Field(default_factory=Limits)
     subagents: list[Subagent] = Field(default_factory=list)
     plan: PlanSpec = Field(default_factory=PlanSpec)
+    surface: SurfaceSpec = Field(default_factory=SurfaceSpec)
+    endpoint: Endpoint | None = Field(None, description="This agent's own model endpoint (base URL and key env names).")
     telemetry: TelemetrySpec = Field(default_factory=TelemetrySpec)
     auth: AuthSpec = Field(default_factory=AuthSpec)
     holder: HolderSpec | None = None
