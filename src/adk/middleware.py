@@ -204,6 +204,13 @@ def writes_file(ctx: RunContext, name: str, tool_object: Any = None) -> bool:
     return name in EDIT_TOOLS or name in ctx.spec.surface.write_tools or bool(meta.get("adk_writes"))
 
 
+def sandbox_read_only(ctx: RunContext) -> bool:
+    """Is the agent's sandbox read-only right now? Its own `readonly` flag decides (`[sandbox] read_only` sets it), read
+    at call time; False without a sandbox."""
+    sandbox = ctx.spec.bound_sandbox()
+    return sandbox is not None and bool(getattr(sandbox, "readonly", False))
+
+
 def _norm_path(path: str) -> str:
     path = posixpath.normpath("/" + path.replace("\\", "/").lstrip("/"))
     return "/" if path == "//" else path
@@ -274,9 +281,13 @@ class ToolSurface(AgentMiddleware):
         if not self.offered(name):
             return self.refuse(call, name, "not_offered", f"`{name}` is not one of your tools. Use the tools you have.")
         if surface.writable is not None:
-            if name == "execute":  # a shell writes anywhere: not with a write allow-list
-                return self.refuse(call, name, "not_writable", "You may not run shell commands that can write files.")
-            if writes_file(self.ctx, name, getattr(request, "tool", None)):
+            if name == "execute":
+                # a shell on a writable sandbox writes anywhere: not with a write allow-list. On a read-only sandbox it
+                # writes nothing in the workspace, so the allow-list has nothing to guard: `sandbox:exec` decides
+                if not sandbox_read_only(self.ctx):
+                    return self.refuse(call, name, "not_writable",
+                                       "You may not run shell commands that can write files.")
+            elif writes_file(self.ctx, name, getattr(request, "tool", None)):
                 paths = files_of(dict(call.get("args") or {}))
                 bad = [p for p in paths if not path_writable(p, surface.writable)]
                 if not paths or bad:

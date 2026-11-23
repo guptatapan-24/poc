@@ -52,3 +52,40 @@ def test_token_parts_property_sum_to_billed_and_never_negative():
         if billed:
             assert sum(scaled.values()) == billed
     assert scale_parts({"system": 0}, 120) == {"history": 120}  # nothing to share it by: still all billed
+
+
+# ---- 16: a write allow-list and `execute` --------------------------------------------------------------------------
+def _exec_agent(make_agent, tmp_path, *, readonly, permissions=("sandbox:exec",)):
+    from test_sandbox import FakeSandbox
+
+    from adk.testing import ScriptedModel, call
+
+    (tmp_path / "work").mkdir(exist_ok=True)
+    fake = FakeSandbox()
+    fake.readonly = readonly
+    model = ScriptedModel(script=[call("execute", "c1", command="pytest -q"), "done"])
+    agent = make_agent(model=model, sandbox=fake, workspace="work", permissions=list(permissions),
+                       surface={"writable": ["/tests/**"]})
+    return agent, model, fake
+
+
+def _result(model, call_id="c1"):
+    return next(str(m.content) for m in model.prompts[-1] if isinstance(m, ToolMessage) and m.tool_call_id == call_id)
+
+
+def test_writable_allows_execute_on_a_read_only_sandbox(make_agent, tmp_path):
+    agent, model, fake = _exec_agent(make_agent, tmp_path, readonly=True)
+    assert agent.run("go").status == "done"
+    assert fake.commands == [("pytest -q", 600)]
+
+
+def test_writable_still_refuses_execute_on_a_writable_sandbox(make_agent, tmp_path):
+    agent, model, fake = _exec_agent(make_agent, tmp_path, readonly=False)
+    assert agent.run("go").status == "done"
+    assert fake.commands == [] and "may not run shell commands" in _result(model)
+
+
+def test_a_read_only_sandbox_still_needs_sandbox_exec(make_agent, tmp_path):
+    agent, model, fake = _exec_agent(make_agent, tmp_path, readonly=True, permissions=())
+    agent.run("go")
+    assert fake.commands == [] and "Permission denied" in _result(model)

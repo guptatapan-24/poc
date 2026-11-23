@@ -143,7 +143,7 @@ A lean agent: a role in a team should cost only what it uses. The defaults chang
 |---|---|---|
 | `offered` | all | Allow-list of tool names the model sees, deepagents' built-ins included (`ls`, `read_file`, `write_file`, `edit_file`, `delete`, `glob`, `grep`, `execute`, `write_todos`, `task`). A tool not listed is not offered, and a call to it is refused (`tool.call` status `denied`, reason `not_offered`). Order is kept, so the prompt prefix stays stable for the provider's cache |
 | `builtin_prompt` | `true` | `false`: the main agent's model gets only this agent's prompt (plus knowledge and pitfalls notes), not deepagents' base prompt and its todo, file and sub-agent sections. Skills and memory are still added |
-| `writable` | anywhere | Path patterns the agent may write (`"/tests/**"`, `"**/test_*.py"`). A write elsewhere, or a write whose path is missing, is refused (reason `not_writable`); `..` cannot escape. With `writable` set, `execute` is refused, since a shell writes anywhere |
+| `writable` | anywhere | Path patterns the agent may write (`"/tests/**"`, `"**/test_*.py"`). A write elsewhere, or a write whose path is missing, is refused (reason `not_writable`); `..` cannot escape. With `writable` set, `execute` is refused on a writable sandbox, since a shell writes anywhere; on a read-only sandbox (its `readonly` flag, `[sandbox] read_only`) it is allowed, governed by `sandbox:exec` alone |
 | `write_tools` | `[]` | The product's own tools that write the file named by their `file_path` or `path` argument, so `writable` applies to them too (tool metadata `adk_writes = True` does the same) |
 | `descriptions` | `{}` | Shorter descriptions for offered tools, by name |
 
