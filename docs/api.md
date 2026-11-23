@@ -37,6 +37,7 @@ Agent.from_file(path, **same_keywords)
 | `http` | An `httpx.AsyncClient` for issuer calls. |
 | `middleware` | A product's own middleware: `AgentMiddleware` instances (main agent only) or `factory(ctx, main)` callables (main agent and sub-agents, every turn). They run inside ADK's stack. Since 0.2.0. |
 | `pitfalls_from` | `fn(run) -> list[str]`: known pitfalls added to the main agent's prompt every turn. Since 0.2.0. |
+| `sandbox` | An `adk.sandbox` backend (`DockerSandbox`, `HttpSandbox`) or any object with the `Sandbox` protocol: deepagents' `execute` tool runs there. Overrides `[sandbox]`. See [sandbox.md](sandbox.md). Since 0.3.0. |
 
 Construction raises `ConfigError` with a plain message if the spec is invalid, or if auth is `none` under
 `ADK_ENV=production`.
@@ -131,6 +132,14 @@ See [telemetry.md](telemetry.md). A sink that raises is logged and ignored. Keep
 ### `requires`, `PermissionMap`
 
 See [auth.md](auth.md).
+
+### Workspace and sandbox, since 0.3.0
+
+`workspace` is a spec field (`Agent(workspace="dir")`): see [workspace.md](workspace.md). `Agent.close()` stops the
+agent's sandbox; `agent.sandbox` is it. Stable: the `adk.sandbox.Sandbox` protocol, `ExecResult`, `SandboxError`,
+`SandboxRefused`, `DockerSandbox` / `DockerConfig`, `HttpSandbox`, and in `adk.workspace` `check`, `read_bytes`,
+`write_bytes`, `list_dir`, `PathRefused`, `WorkspaceBackend`. The adapters in `adk.sandbox.backend` follow deepagents'
+backend protocol and change with it.
 
 ## Command line
 

@@ -140,6 +140,8 @@ any limit, its end date, or the kill switch. An approval pauses only that thread
 - [docs/spec.md](docs/spec.md): every setting
 - [docs/auth.md](docs/auth.md): auth modes, tokens, permissions
 - [docs/telemetry.md](docs/telemetry.md): events and sinks
+- [docs/workspace.md](docs/workspace.md): a real folder as the agent's files, and its path rules
+- [docs/sandbox.md](docs/sandbox.md): where commands run: the protocol, Docker and a central sandbox service
 - [CHANGELOG.md](CHANGELOG.md): what changed in each version
 - [examples/](examples): minimal, monitoring on a schedule, on behalf of a person
 

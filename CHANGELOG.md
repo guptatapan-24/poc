@@ -49,6 +49,28 @@ code and HTTP calls keep working unchanged.
 | 13 refusals invisible to extensions | `tool.denied` event, `on_tool_denied` hook, `denied` trace steps |
 | 14 orchestration primitive | `adk.swarm` |
 
+### Added: workspace and sandbox (gaps 1, 3)
+
+Everything is additive: without `workspace` or a sandbox an agent behaves exactly as in 0.2.0.
+
+- **Workspace** ([docs/workspace.md](docs/workspace.md)): `workspace = "dir"` (or `[workspace]` with `read_only`,
+  `protect`, `max_file_bytes`), also `Agent(workspace=...)`. The built-in file tools work on that folder through virtual
+  paths. Every path is checked: no `..`, `~`, NUL or drive letter; a symlink or Windows junction / reparse point on any
+  component is refused and left out of `ls`, `glob` and `grep`; the resolved path stays inside; size caps; `protect`
+  (default `.git`) and `read_only` are never written. What deepagents offloads stays in state under `/.adk_scratch/`.
+  `adk.workspace` exposes the checks (`check`, `read_bytes`, `write_bytes`, `list_dir`, `WorkspaceBackend`).
+- **Sandbox** ([docs/sandbox.md](docs/sandbox.md)): the `adk.sandbox.Sandbox` protocol (`ensure`, `exec` with timeout,
+  streamed output and exit code, `read_file` / `write_file` / `list_files`, `readonly`, `network`, `close`), adapted to
+  deepagents' `SandboxBackendProtocol`, so deepagents' own `execute` tool runs in the agent's sandbox. `execute` needs
+  `sandbox:exec`; `sandbox_network` (backends that allow it) needs `net:allow` and always a person's yes. Set it with
+  `Agent(sandbox=...)` or `[sandbox]`; `Agent.close()` stops it.
+- Two backends: `DockerSandbox` (cap-drop ALL, no-new-privileges, `--init`, memory / CPU / pids caps, network off,
+  workspace bind mount, optional read-only, protected paths mounted read-only, timeout killed inside the container,
+  per-name container replacing only its own, a cap on concurrent sandboxes, image pulled never built) and `HttpSandbox`
+  (a central sandbox service: lease, NDJSON exec, kill, touch, stop, file API, client key from an env var and optional
+  act-as).
+- Telemetry: `exec.start`, `exec.output` (redacted, at most one a second), `exec.end` (exit code, duration, status).
+
 ## 0.2.0 (2026-11-21)
 
 ADK becomes the one agent engine a product builds on, instead of a product forking generic agent code. The audit

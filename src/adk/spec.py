@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
 from .cron import Cron
 from .errors import ConfigError
@@ -214,6 +214,60 @@ class TelemetrySpec(_Model):
     otel: bool = True
 
 
+class WorkspaceSpec(_Model):
+    """A real folder as the agent's files. `workspace = "dir"` is short for `[workspace] path = "dir"`."""
+
+    path: str = Field(description="The folder; relative to the agent file's folder. It must exist and not be a link.")
+    read_only: bool = Field(False, description="Nothing in it is ever written by the file tools or the sandbox.")
+    protect: list[str] = Field(default_factory=lambda: [".git"], description="Paths or globs never written (a "
+                               "sandbox mounts existing ones read-only).")
+    max_file_bytes: int = Field(2_000_000, gt=0, description="Larger files are neither read nor written.")
+    allow_git: bool = Field(False, description="Let the agent write a `.git` folder. Off: any path through `.git` "
+                                              "(in any spelling the filesystem treats as the same) is never written.")
+
+
+class SandboxSpec(_Model):
+    """Where the agent's commands run. See docs/sandbox.md."""
+
+    backend: Literal["docker", "http"]
+    image: str | None = Field(None, description="docker: required, pulled if missing, never built. http: optional.")
+    name: str | None = Field(None, description="docker: the container name; http: the ref. Default adk-<agent name>.")
+    network: bool = Field(False, description="docker: start with network. Off by default; `sandbox_network` asks.")
+    read_only: bool = Field(False, description="The sandbox cannot write its workspace.")
+    timeout: int = Field(600, gt=0, description="Seconds a command may run when it does not say.")
+    max_timeout: int = Field(1800, gt=0, description="The longest a command may ask for.")
+    memory: str = Field("1g", description="docker: memory cap, like 512m or 2g.")
+    cpus: str = Field("1", description="docker: CPU cap.")
+    pids: int = Field(256, gt=0, description="docker: process cap.")
+    max_containers: int = Field(3, gt=0, description="docker: ADK sandboxes on this machine; above it, refused.")
+    user: str | None = Field(None, description="docker: run as this uid[:gid].")
+    env: dict[str, str] = Field(default_factory=dict, description="docker: plain environment for commands. No "
+                                                                  "secrets: they would be visible to the agent.")
+    volumes: dict[str, str] = Field(default_factory=dict, description="docker: named volume to path inside.")
+    pull: bool = Field(True, description="docker: pull the image when it is not on the machine.")
+    url: str | None = Field(None, description="http: the service's base URL.")
+    url_env: str | None = Field(None, description="http: env var holding the base URL instead.")
+    key_env: str | None = Field(None, description="http: env var holding the client key. Required.")
+    act_as_env: str | None = Field(None, description="http: env var naming the person calls act for.")
+    remote_workspace: str | None = Field(None, description="http: the workspace folder as the service sees it.")
+    idle_seconds: int | None = Field(None, ge=60, description="http: ask the service to reap it sooner when idle.")
+
+    @model_validator(mode="after")
+    def _check(self) -> SandboxSpec:
+        if self.max_timeout < self.timeout:
+            raise ValueError("max_timeout must not be shorter than timeout")
+        if self.backend == "docker" and not self.image:
+            raise ValueError("backend 'docker' needs an image, for example image = \"python:3.12-slim\"")
+        if self.backend == "http":
+            if not (self.url or self.url_env):
+                raise ValueError("backend 'http' needs url or url_env")
+            if not self.key_env:
+                raise ValueError("backend 'http' needs key_env (the env var with the client key)")
+            if not (self.remote_workspace or "").startswith("/"):
+                raise ValueError("backend 'http' needs remote_workspace, an absolute path on the service's side")
+        return self
+
+
 class AgentSpec(_Model):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
     prompt: str
@@ -241,6 +295,19 @@ class AgentSpec(_Model):
     permission_map: PermissionMapSpec | None = None
     pricing: dict[str, Price] = Field(default_factory=dict, description="Model name to price.")
     checkpoint: str | None = Field(None, description="sqlite:///path or postgresql://... Default: SQLite in state dir.")
+    workspace: WorkspaceSpec | None = Field(None, description="A folder on disk the file tools work in, instead of "
+                                                                "files kept in the run's state.")
+    sandbox: SandboxSpec | None = Field(None, description="Where the agent's commands run (the `execute` tool).")
+    _sandbox: Any = PrivateAttr(None)  # the Agent's live sandbox object, read when the graph is built
+
+    @field_validator("workspace", mode="before")
+    @classmethod
+    def _workspace_shorthand(cls, value: Any) -> Any:
+        return {"path": str(value)} if isinstance(value, (str, Path)) else value
+
+    def bound_sandbox(self) -> Any:
+        """The sandbox object the Agent bound to this spec (from `Agent(sandbox=...)` or `[sandbox]`), or None."""
+        return self._sandbox
 
     @field_validator("trigger", mode="before")
     @classmethod

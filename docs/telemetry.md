@@ -38,6 +38,7 @@ secret-looking environment variables. Full prompts are off by default.
 | `task.capped` | `call_id, cap`: a sub-agent task over `limits.max_parallel_tasks` was not started |
 | `subagent.start`, `subagent.end` | `subagent, call_id`; also `status, size_chars` |
 | `mcp.attach` | `server, ok, tools, error` |
+| `exec.start`, `exec.output`, `exec.end` | A command in the agent's sandbox: `sandbox, timeout_s, command`; `sandbox, text` (redacted, at most one a second); `sandbox, status, exit_code, duration_ms, size_chars, truncated, output_preview`. No command, text or output with `metadata` capture. See [sandbox.md](sandbox.md) |
 | `compaction` | `messages`. The summarizer's own call is a `model.call` with `purpose: "summarization"` |
 | `context.trim` | `tokens_before, tokens_saved, stubbed` |
 | `approval.requested`, `approval.answered` | `id, tool, permissions, args_preview` (the run record's approval also holds `args`: the full arguments, redacted, long strings cut at 20,000 characters); `tool, call_id, decision, by`. The plan's approval has `tool: "plan"` |

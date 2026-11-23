@@ -11,14 +11,18 @@ from typing import Any, Callable, Iterable
 from langchain.agents.middleware import AgentMiddleware
 
 from .auth import Authenticator
-from .authz import BUILTIN_TOOLS, INTERNAL_TOOLS, Authorizer, Identity, PermissionMap, PolicyDecider, Principal, normalize
+from .authz import (BUILTIN_TOOLS, INTERNAL_TOOLS, Authorizer, Identity, PermissionMap, PolicyDecider, Principal, ToolInfo,
+                    normalize)
 from .compile import as_tool, tool_registry
 from .context import RunRecord, RunStore
 from .errors import ConfigError
 from .mcp import Attached, attach_one
 from .runner import Runner
+from .sandbox import EXEC_PERMISSION, Sandbox, network_tool, supports_network
+from .sandbox import from_spec as sandbox_from_spec
 from .spec import AgentSpec
 from .telemetry import JsonlSink, OtelSink, Telemetry, TelemetrySink
+from .workspace import resolve_root
 
 
 class Agent:
@@ -30,6 +34,10 @@ class Agent:
     A product built on ADK extends it here, without forking: `middleware` (instances, or `factory(ctx, main)` called
     every turn; see `adk.middleware.extension_middleware`) and `pitfalls_from` (`fn(run) -> list[str]`, lessons added
     to the prompt). A run's `meta` carries the product's own labels to its middleware.
+
+    `workspace` (a spec field, so also `Agent(workspace="dir")`): a folder on disk the file tools work in. `sandbox`: an
+    `adk.sandbox` backend (or anything with that protocol) the `execute` tool runs commands in; `[sandbox]` in the
+    spec builds one. See docs/workspace.md and docs/sandbox.md. `close()` stops the sandbox.
     """
 
     def __init__(self, spec: AgentSpec | dict[str, Any] | None = None, *, tools: Iterable[Any] = (), model: Any = None,
@@ -37,7 +45,8 @@ class Agent:
                  decider: PolicyDecider | None = None, sinks: Iterable[TelemetrySink] = (),
                  on_pause: Callable[[RunRecord, str], None] | None = None, state_dir: str | Path | None = None,
                  base_dir: str | Path | None = None, http: Any = None, middleware: Iterable[Any] = (),
-                 pitfalls_from: Callable[[RunRecord], Iterable[str]] | None = None, **fields: Any) -> None:
+                 pitfalls_from: Callable[[RunRecord], Iterable[str]] | None = None, sandbox: Any = None,
+                 **fields: Any) -> None:
         if isinstance(spec, AgentSpec):
             if fields:
                 raise ConfigError(f"Pass either a spec or fields, not both: {', '.join(fields)}")
@@ -55,6 +64,12 @@ class Agent:
             raise ConfigError("middleware entries are AgentMiddleware instances or factory(ctx, main) callables.")
         self.pitfalls_from = pitfalls_from
         self.base_dir = Path(base_dir) if base_dir else Path.cwd()
+        self.workspace = resolve_root(self.spec.workspace.path, self.base_dir) if self.spec.workspace else None
+        self.sandbox = sandbox if sandbox is not None else sandbox_from_spec(self.spec, self.base_dir)
+        if self.sandbox is not None and not isinstance(self.sandbox, Sandbox):
+            raise ConfigError("sandbox must have the adk.sandbox.Sandbox members (exec, ensure, read_file, ...).")
+        self.spec._sandbox = self.sandbox
+        self.sandbox_tools = [network_tool(self.sandbox)] if self.sandbox is not None and supports_network(self.sandbox) else []
         self.state_dir = Path(state_dir) if state_dir else Path.cwd() / ".adk" / self.spec.name
         self.extra_sinks = list(sinks)
         pmap = self.spec.permission_map
@@ -65,7 +80,7 @@ class Agent:
         self.store = RunStore(self.state_dir)
         self.revoked_file = self.state_dir / "revoked.json"
         revoked = set(json.loads(self.revoked_file.read_text(encoding="utf-8"))) if self.revoked_file.exists() else set()
-        self.authorizer = Authorizer(permission_map=permission_map, decider=decider, tools=tool_registry(self.tools, []),
+        self.authorizer = Authorizer(permission_map=permission_map, decider=decider, tools=self._registry([]),
                                      revoked=revoked)
         self.runner = Runner(self)
         self._attached: dict[str, Attached] = {}
@@ -201,8 +216,20 @@ class Agent:
                     raise ConfigError(f"Required MCP server {name} did not attach: {known.error}")
             reports.append(known.report())
         self.mcp_report = reports
-        self.authorizer.tools = tool_registry(self.tools, list(self._attached.values()))
-        return [*self.tools, *(t for a in self._attached.values() for t in a.tools)]
+        self.authorizer.tools = self._registry(list(self._attached.values()))
+        return [*self.tools, *self.sandbox_tools, *(t for a in self._attached.values() for t in a.tools)]
+
+    def _registry(self, attached: list[Attached]) -> dict[str, ToolInfo]:
+        """The tools and what they require. With a sandbox, deepagents' `execute` runs in it and needs sandbox:exec."""
+        out = tool_registry([*self.tools, *self.sandbox_tools], attached)
+        if self.sandbox is not None:
+            out["execute"] = ToolInfo("execute", "sandbox", [EXEC_PERMISSION])
+        return out
+
+    def close(self) -> None:
+        """Stop the agent's sandbox, if it has one. Runs started later start it again."""
+        if self.sandbox is not None:
+            self.sandbox.close()
 
     async def capabilities(self, principal: Principal | None = None) -> dict[str, Any]:
         """What this agent is made of, and what it may do for this principal. Local answers; a decider may narrow further."""
