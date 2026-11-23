@@ -124,10 +124,17 @@ DELTA_FLUSH_CHARS = 80   # a streamed model.text delta is sent at a newline or t
 
 
 def _context_chars(text: str) -> int:
-    total = 0
+    """Characters inside context tags, each character counted once: a tag nested in another (`<context>` around a
+    `<context-pack>`), or two overlapping ones, count as their union, never twice. Never more than `len(text)`."""
+    spans: list[tuple[int, int]] = []
     for tag in CONTEXT_TAGS:
-        for m in re.finditer(rf"<{re.escape(tag)}(?:\s[^>]*)?>.*?</{re.escape(tag)}>", text, re.S):
-            total += len(m.group(0))
+        spans += [m.span() for m in re.finditer(rf"<{re.escape(tag)}(?:\s[^>]*)?>.*?</{re.escape(tag)}>", text, re.S)]
+    total, end = 0, 0
+    for start, stop in sorted(spans):
+        start = max(start, end)
+        if stop > start:
+            total += stop - start
+            end = stop
     return total
 
 
@@ -162,10 +169,13 @@ def prompt_parts(messages: list[BaseMessage], tools: Any) -> dict[str, int]:
 
 
 def scale_parts(chars: dict[str, int], real_input: int) -> dict[str, int]:
-    """The chars/4 estimate scaled to the provider's real input total, so the parts add up to what was billed."""
-    est = {k: v / CHARS_PER_TOKEN for k, v in chars.items()}
+    """The chars/4 estimate scaled to the provider's real input total, so the parts add up to what was billed (exactly,
+    and none negative). Without a billed total the estimate is returned as it is."""
+    est = {k: max(0, v) / CHARS_PER_TOKEN for k, v in chars.items()}
     total = sum(est.values())
-    if not real_input or not total:
+    if real_input > 0 and not total:
+        return {"history": real_input}  # nothing to share it by: billed input is never dropped
+    if real_input <= 0 or not total:
         return {k: int(round(v)) for k, v in est.items() if v}
     out = {k: int(v * real_input / total) for k, v in est.items()}
     out[max(out, key=lambda k: out[k])] += real_input - sum(out.values())  # the rounding remainder on the largest
