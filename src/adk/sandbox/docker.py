@@ -102,6 +102,11 @@ class DockerSandbox:
     def id(self) -> str:
         return self.name
 
+    @property
+    def workdir(self) -> str:
+        """Where commands start inside the container: the workspace mount."""
+        return MOUNT
+
     # ---- pure argv builders (unit-tested) ----------------------------------------------------------------
     @staticmethod
     def host_path(path: Path) -> str:

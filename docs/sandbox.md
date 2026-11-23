@@ -30,8 +30,10 @@ agent.close()                            # stops the container; the next run sta
 | `sandbox_network(reason)` | `net:allow`, and always a person's yes | backends that let the agent switch the network on (docker). The container restarts with network; the workspace is kept |
 
 `approvals = ["sandbox:exec"]` makes every command wait for a person. A timeout the model asks for is capped at
-`max_timeout`; with none, `timeout` applies. The model is told where its commands run, whether the network is on and
-whether the workspace is read-only.
+`max_timeout`; with none, `timeout` applies. The model is told where its commands start (the sandbox's `workdir`),
+whether the network is on and whether the workspace is read-only. The note names only the tools the agent has
+(`[surface] offered`): how file-tool paths map into the sandbox only when it has file tools, nothing about commands when
+it has no `execute`.
 
 ## The protocol
 
@@ -45,6 +47,7 @@ Any object with these members is a sandbox (`adk.sandbox.Sandbox`):
 | `exec(command, timeout=600, on_output=None) -> ExecResult` | run with a shell in the workspace; output streamed to `on_output`; `code`, `output`, `seconds`, `timed_out`, `truncated` |
 | `read_file(path)`, `write_file(path, data)`, `list_files(path)` | the workspace's files; `..` and links refused |
 | `close()` | stop and remove it |
+| `workdir` (optional) | where commands start, named in the model's note (docker `/workspace`, http the remote workspace) |
 | `network_switch` (optional) | `False` when the backend decides network reach itself: no `sandbox_network` tool |
 
 ADK adapts it to deepagents' `SandboxBackendProtocol` (`adk.sandbox.backend`):

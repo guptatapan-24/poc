@@ -29,8 +29,8 @@ from .base import SandboxError
 
 OUTPUT_EVENT_CHARS = 4000
 OUTPUT_EVERY_SECONDS = 1.0
-NOTE = ("Shell commands (the `execute` tool) run in a sandbox, in the workspace folder: the file tools' `/src/a.py` is "
-        "`src/a.py` there. {network}{readonly}")
+#: deepagents' file tools: the note maps their paths to the sandbox's only when the role has one of them
+FILE_TOOLS = ("ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep")
 
 
 class _Streamer:
@@ -255,10 +255,29 @@ class RemoteFiles(_Executes, BaseSandbox):
         return await asyncio.to_thread(self.download_files, paths)
 
 
-def sandbox_note(sandbox: Any) -> str:
-    network = "Its network is on. " if getattr(sandbox, "network", False) else "It has no network. "
-    readonly = "Its workspace is read-only." if getattr(sandbox, "readonly", False) else ""
-    return NOTE.format(network=network, readonly=readonly).strip()
+def sandbox_note(sandbox: Any, offered: list[str] | None = None) -> str:
+    """The system-prompt note about the sandbox, naming only the tools the agent has (`offered`, None: all of them).
+
+    With `execute`: where commands start (the sandbox's `workdir`, the workspace root) and, only with file tools too,
+    how their paths map there. Without `execute`: nothing, except that the files are read-only when they are."""
+    has_exec = offered is None or "execute" in offered
+    has_files = offered is None or any(t in offered for t in FILE_TOOLS)
+    readonly = bool(getattr(sandbox, "readonly", False))
+    if not has_exec:
+        return "The workspace is read-only: the file tools cannot change it." if readonly and has_files else ""
+    workdir = str(getattr(sandbox, "workdir", "") or "")
+    where = f"`{workdir}`, the workspace root" if workdir else "the workspace root"
+    parts = [f"Shell commands (the `execute` tool) run in a sandbox and start in {where}."]
+    if has_files:
+        parts.append("The file tools' paths start at that root: the file tool path `/src/a.py` is `src/a.py` in a "
+                     "command" + (f" (`{workdir.rstrip('/')}/src/a.py`)" if workdir else "")
+                     + "; there is no `/src` folder in the sandbox.")
+    else:
+        parts.append("Use paths relative to it.")
+    parts.append("Its network is on." if getattr(sandbox, "network", False) else "It has no network.")
+    if readonly:
+        parts.append("Its workspace is read-only.")
+    return " ".join(parts)
 
 
 def workspace_backend(ctx: Any, backend: Any, base_dir: Any) -> tuple[Any, str]:
@@ -285,4 +304,4 @@ def workspace_backend(ctx: Any, backend: Any, base_dir: Any) -> tuple[Any, str]:
     routes = dict(getattr(backend, "routes", None) or {})
     routes[ws.SCRATCH] = StateBackend()  # deepagents' offloads stay in state, never in the folder
     composite = CompositeBackend(default=default, routes=routes, artifacts_root=ws.SCRATCH.rstrip("/"))
-    return composite, sandbox_note(sandbox) if sandbox is not None else ""
+    return composite, sandbox_note(sandbox, spec.surface.offered) if sandbox is not None else ""

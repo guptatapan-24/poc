@@ -123,3 +123,46 @@ def test_endpoint_model_options_reach_the_client(monkeypatch):
         AgentSpec.build({"name": "a", "prompt": "p", "endpoint": {"api_key_env": "K", "temperature": 5}})
     with pytest.raises(ConfigError):
         AgentSpec.build({"name": "a", "prompt": "p", "endpoint": {"api_key_env": "K", "options": {"mid": {"x": 1}}}})
+
+
+# ---- 21: the sandbox note names only the tools the agent has -------------------------------------------------------
+def _system_prompt(make_agent, tmp_path, offered, *, readonly=False, workdir="/workspace"):
+    from test_sandbox import FakeSandbox
+
+    from adk.testing import ScriptedModel
+
+    (tmp_path / "work").mkdir(exist_ok=True)
+    fake = FakeSandbox()
+    fake.readonly = readonly
+    fake.workdir = workdir
+    model = ScriptedModel(script=["done"])
+    make_agent(model=model, sandbox=fake, workspace="work", permissions=["sandbox:exec"],
+               surface={"offered": offered, "builtin_prompt": False}).run("go")
+    return str(model.prompts[0][0].content)
+
+
+def test_note_without_file_tools_does_not_mention_them(make_agent, tmp_path):
+    text = _system_prompt(make_agent, tmp_path, ["execute"])
+    assert "start in `/workspace`, the workspace root" in text and "Use paths relative to it" in text
+    assert "file tool" not in text and "/src" not in text
+
+
+def test_note_with_file_tools_maps_their_paths(make_agent, tmp_path):
+    text = _system_prompt(make_agent, tmp_path, ["execute", "read_file", "edit_file"])
+    assert "`/src/a.py` is `src/a.py` in a command (`/workspace/src/a.py`)" in text
+    assert "no `/src` folder" in text
+
+
+def test_no_note_about_commands_without_execute(make_agent, tmp_path):
+    assert "Shell commands" not in _system_prompt(make_agent, tmp_path, ["read_file"])
+    text = _system_prompt(make_agent, tmp_path, ["read_file"], readonly=True)
+    assert "Shell commands" not in text and "read-only" in text
+    assert "sandbox" not in _system_prompt(make_agent, tmp_path, ["write_todos"], readonly=True).lower()
+
+
+def test_backends_name_their_working_directory(tmp_path):
+    from adk.sandbox import DockerConfig, DockerSandbox, HttpSandbox
+
+    (tmp_path / "w").mkdir()
+    assert DockerSandbox("adk-t", tmp_path / "w", DockerConfig(image="python:3.12-slim")).workdir == "/workspace"
+    assert HttpSandbox("http://svc.invalid", "r1", "/work/r1/", key="k" * 20).workdir == "/work/r1"

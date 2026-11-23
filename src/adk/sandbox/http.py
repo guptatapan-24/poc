@@ -78,6 +78,11 @@ class HttpSandbox:
     def id(self) -> str:
         return self.ref
 
+    @property
+    def workdir(self) -> str:
+        """Where commands start: the workspace folder as the service sees it."""
+        return self.workspace
+
     def url(self, suffix: str = "") -> str:
         return f"{self.base}/{quote(self.ref, safe='')}{suffix}"
 
