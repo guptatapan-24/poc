@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.3.0 (2026-11-23)
+
+A run explains itself, and a product gets a team with an honest verdict loop. Everything is additive: 0.2.0 specs,
+code and HTTP calls keep working unchanged.
+
+### Added
+
+- **Run trace** (`adk.trace`, [docs/trace.md](docs/trace.md)): every run records a tree of steps with no product code:
+  the run, plan first, every model call (tokens in / out / cached, input tokens by part), every tool call (full redacted
+  arguments, result, files written), every refused call, and how it ended. `agent.trace(run_id)`, saved at
+  `<state_dir>/runs/<id>.trace.json`. A host records many runs into one trace: `run(..., trace=, trace_step=,
+  trace_role=)`. Versioned schema (`adk.trace`, version 1) with a JSON Schema file
+  (`src/adk/trace/trace.schema.json`); traces of the first format are read too.
+- **HTML report**: `adk.trace.render_html(trace)`, one standalone page (flow chart, summary, details on click),
+  offline and byte-identical for the same trace.
+- **Swarm** (`adk.swarm`, [docs/swarm.md](docs/swarm.md)): coordinator, worker(s), the product's checks, tester and
+  reviewer in parallel with fresh contexts, verdicts (a missing one fails), only the findings and the current diff
+  looped back to the worker, `max_rounds`, never "done" when a verdict or a check failed. Research and review variants.
+  Each role is its own `Agent` with its own deny list and lean surface; every step is in the trace.
+- **`[surface]`**: `offered` (allow-list of tools, deepagents' built-ins included), `builtin_prompt = false` (the
+  agent's prompt alone), `writable` path patterns, `write_tools`, `descriptions`.
+- **`[endpoint]`**: per-agent model endpoint from env var names (`base_url_env`, `api_key_env`, `tiers`).
+- **Per run**: `deny=[...]` narrows one run (event reason `run_denied:...`), `sinks=[...]` and `middleware=[...]` for
+  one run only, `secrets=[...]` masked from then on.
+- **Events**: `model.text` (what the model said; streamed `delta` pieces when the provider streams; text only with
+  capture `full` or `telemetry.model_text = true`); `tool.denied` for every refused call, and `on_tool_denied(ctx,
+  tool, args, reason)` on extension middleware; `model.call` has `parts`, and cache hits are read from the raw usage of
+  OpenAI-compatible providers too.
+- **Approvals** carry the full arguments, redacted (`Approval.args`), beside the 300-character preview.
+- Built-in `delete` is mapped to `fs:write` under a permission map (it was refused as undeclared).
+
+### Engine gaps from the proof of concept
+
+| Gap | Closed by |
+|---|---|
+| 1 filesystem on disk, 3 sandboxed execution | Not here: a separate branch (`feat/sandbox`) |
+| 2 remove built-in tools | `[surface] offered` |
+| 4 per-agent model URL / key | `[endpoint]` |
+| 5 per-run permissions | `run(..., deny=[...])` |
+| 6 tool started, streamed model text | `tool.start` (0.2.0), `model.text` |
+| 7 full approval arguments | `Approval.args` |
+| 8 extra secret values | `adk.redaction.add_values` (0.2.0), and `run(..., secrets=[...])` |
+| 9 replace a built-in by name | Dropped: take the built-in away with `offered` and add your tool under another name |
+| 10 lean mode | `[surface] offered` + `builtin_prompt = false` |
+| 11 token parts | `model.call` `parts`, trace `parts`, `CONTEXT_TAGS`; cache hits from raw usage |
+| 12 per-run sinks / middleware | `run(..., sinks=, middleware=, trace=)` |
+| 13 refusals invisible to extensions | `tool.denied` event, `on_tool_denied` hook, `denied` trace steps |
+| 14 orchestration primitive | `adk.swarm` |
+
 ## 0.2.0 (2026-11-21)
 
 ADK becomes the one agent engine a product builds on, instead of a product forking generic agent code. The audit

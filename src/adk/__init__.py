@@ -10,4 +10,4 @@ from .telemetry import JsonlSink, OtelSink, TelemetrySink
 __all__ = ["Agent", "AgentSpec", "AuthError", "ConfigError", "Decision", "Identity", "JsonlSink", "OtelSink",
            "PermissionMap", "Plan", "PolicyDecider", "Principal", "RunRecord", "TelemetrySink", "needs_approval",
            "requires"]
-__version__ = "0.2.0"
+__version__ = "0.3.0"
