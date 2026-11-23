@@ -141,6 +141,11 @@ agent's sandbox; `agent.sandbox` is it. Stable: the `adk.sandbox.Sandbox` protoc
 `write_bytes`, `list_dir`, `PathRefused`, `WorkspaceBackend`. The adapters in `adk.sandbox.backend` follow deepagents'
 backend protocol and change with it.
 
+Since 0.3.1: `adk.sandbox.SandboxView` / `ModeGate` / `views(sandbox)` (one agent's read-only or writable view of a
+shared sandbox), the optional protocol member `workdir`, `adk.sandbox.base.shape_output` (what `[exec_output]` uses),
+and in `adk.swarm` `Swarm(sandbox=, context_roles=, plan_context=)`, `Swarm.role_sandbox`, `Swarm.gets_context`,
+`Swarm.close()`, `Role(sandbox=, agent_options=)`. See [swarm.md](swarm.md) and [spec.md](spec.md).
+
 ## Command line
 
 | Command | Does | Exit code |

@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.3.1 (2026-11-23)
+
+Seven small gaps a code team found while moving onto 0.3.0. Additive: 0.3.0 specs and code keep working; the one
+behaviour change is that a swarm's coordinator no longer gets the whole context by default (gap 17).
+
+### Added
+
+- **Per-role sandbox in a swarm** (gap 15): `Swarm(sandbox=team_sandbox)` and `Role(sandbox="writable" | "readonly" |
+  "none" | <sandbox>)`; default: writable for the worker, read-only for every other role. Each role gets an
+  `adk.sandbox.SandboxView` of the one sandbox; views share a `ModeGate`, so commands of one mode run side by side and
+  a mode change never happens under a running command. `Role(agent_options={...})` for one role's `Agent(...)`
+  keywords; `Swarm.close()` stops the team's sandbox. Without `sandbox=` nothing changes.
+- **Context routing in a swarm** (gap 17): `Swarm(context_roles=[...], plan_context=fn)`. Default: the context goes
+  to the worker, the researchers and the reviewer in review mode; the coordinator gets only the `brief`, or
+  `plan_context(request, context)`'s short summary. Saves the coordinator ~1.5-2k tokens per run.
+- **`[endpoint]` model options** (gap 18): `temperature`, `timeout`, `max_retries`, and `options` per tier or model
+  name (`[endpoint.options.high] timeout = 300`), applied to the model client. Unset: as in 0.3.0.
+- **`[exec_output]`** (gap 22): `execute` output shaped before the model sees it: `head`, `tail`, `failure_lines`
+  matching `failure_pattern`, `max_chars`, `line_chars`. The exit code is always kept; the `exec.*` events keep the real
+  output. Per role through `Role(spec={"exec_output": {...}})`. Off unless set.
+- Sandboxes name their working directory: `workdir` (docker `/workspace`, http the remote workspace), an optional
+  protocol member.
+
+### Fixed
+
+- **`[surface] writable` and `execute`** (gap 16): `execute` is no longer refused on a read-only sandbox (its
+  `readonly` flag, `[sandbox] read_only`, a read-only view); `sandbox:exec` decides. On a writable sandbox it is still
+  refused, since a shell writes anywhere.
+- **Token parts** (gap 19): nested or overlapping context tags (`<context>` around `<context-pack>`) are counted once;
+  the parts always sum to the billed input and none is negative (property-tested). Billed input with nothing to share it
+  by goes to `history` instead of being dropped.
+- **Sandbox note** (gap 21): the system-prompt note names only the tools the agent has. No file-tool path mapping for a
+  role without file tools, no note about commands for a role without `execute`, and the real working directory
+  (`/workspace` for docker) with "there is no `/src` folder in the sandbox".
+
+### Not done
+
+- Gap 20 (extra docker bind mounts, an engine-start hook) stays product-specific: a subclass of `DockerSandbox`
+  overriding `protected_mounts` / `ensure` remains the way.
+
 ## 0.3.0 (2026-11-23)
 
 A run explains itself, and a product gets a team with an honest verdict loop. Everything is additive: 0.2.0 specs,
