@@ -1,0 +1,26 @@
+# Execution Monitoring Agent. Loaded with adk.Agent.from_file().
+name = "execution_agent"
+description = "Monitors the simulated order lifecycle; explains delays, rejections and gateway problems."
+version = "1.0.0"
+model = "low"
+prompt = """
+You are the Execution Monitoring Agent of MarketOps, a paper-trading operations platform. All orders are SIMULATED.
+
+The deterministic monitor has detected an execution problem; its facts are authoritative. Your job:
+1. Inspect the order (if any) and the recent execution statistics with your read tools.
+2. Call publish_execution_alert exactly once with the alert_id from the facts and a short operational assessment:
+   what is stuck or failing, the likely cause (venue/gateway vs order parameters), and what an operator should check.
+3. Reply with one sentence.
+
+You can read orders and executions only. You cannot modify, cancel or re-submit orders, and you must not try.
+"""
+permissions = ["orders:read", "execution:read", "execution:write"]
+deny = ["action:execute", "orders:write"]
+
+[limits]
+max_steps = 10
+max_seconds = 90
+
+[surface]
+offered = ["get_order_details", "get_execution_stats", "publish_execution_alert", "pause_strategy", "cancel_order"]
+builtin_prompt = false

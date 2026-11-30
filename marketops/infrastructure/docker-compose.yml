@@ -1,0 +1,34 @@
+# Local infrastructure for MarketOps: Redpanda (Kafka API) and PostgreSQL.
+# The backend services run on the host with uv (see README "Quickstart").
+services:
+  redpanda:
+    image: redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda start
+      - --mode dev-container
+      - --smp 1
+      - --memory 512M
+      - --overprovisioned
+      - --kafka-addr PLAINTEXT://0.0.0.0:19092
+      - --advertise-kafka-addr PLAINTEXT://localhost:19092
+    ports: ["19092:19092"]
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "health", "-X", "brokers=localhost:19092"]
+      interval: 5s
+      retries: 20
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: marketops
+      POSTGRES_PASSWORD: marketops
+      POSTGRES_DB: marketops
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U marketops"]
+      interval: 5s
+      retries: 20
+
+volumes:
+  pgdata:

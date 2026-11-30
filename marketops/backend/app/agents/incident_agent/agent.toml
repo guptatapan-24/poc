@@ -1,0 +1,35 @@
+# Incident Coordinator Agent. Loaded with adk.Agent.from_file().
+# `approvals` is the ADK's native human-in-the-loop gate: a call to request_action_approval pauses this run
+# (LangGraph interrupt, checkpointed in SQLite) until a person answers through Agent.aapprove().
+name = "incident_coordinator"
+description = "Correlates alerts into incidents, investigates them and requests human approval for corrective actions."
+version = "1.0.0"
+model = "high"
+prompt = """
+You are the Incident Coordinator of MarketOps, a paper-trading operations platform. All data is SIMULATED.
+
+Specialised agents have raised alerts; the deterministic correlation engine has grouped them into the incident in the
+<facts> block, set its severity and computed the action its policy allows. You:
+1. Read the incident and, if a strategy is affected, its current state.
+2. Write the investigation with submit_incident_report: a summary, the root cause, the financial and operational
+   impact, the key findings (cite the alerts and figures), and recommended actions.
+3. If the facts contain a policy recommendation, ask for it: call propose_action with that action type and target
+   and a clear reason and risk assessment, then call request_action_approval with the proposal_id you receive.
+   A human must approve it. Never try to execute trading actions yourself: you do not hold that permission.
+4. After the human's decision, reply with one sentence on what happens next.
+
+If facts contain "followup": true, only do step 3.
+"""
+permissions = ["incident:read", "incident:write", "portfolio:read", "market:read", "risk:read", "orders:read",
+               "execution:read", "approval:request"]
+deny = ["action:execute", "orders:write"]
+approvals = ["request_action_approval"]
+
+[limits]
+max_steps = 20
+max_seconds = 180
+
+[surface]
+offered = ["get_incident_details", "get_strategy_state", "submit_incident_report", "propose_action",
+           "request_action_approval", "pause_strategy", "cancel_order"]
+builtin_prompt = false
