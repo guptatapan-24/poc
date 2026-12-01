@@ -266,6 +266,11 @@ class IncidentCoordinatorWorker(AgentWorker):
             ap = await s.get(Approval, p["approval_id"])
         if ap is None or not ap.adk_run_id or not ap.adk_approval_id:
             return
+        run = self.runtime.agent.get(ap.adk_run_id)
+        if run is None or run.status != "waiting_approval":
+            log.info("approval %s: ADK run already answered (%s); duplicate decision ignored", ap.id,
+                     run.status if run else "unknown run")
+            return
         decision = "approve" if ap.status == "APPROVED" else "reject"
         try:
             await self.runtime.resume_approval(ap.adk_run_id, ap.adk_approval_id, decision, by=ap.reviewer or "unknown",
@@ -296,13 +301,17 @@ class IncidentCoordinatorWorker(AgentWorker):
     async def expire_approvals(self) -> None:
         now = datetime.now(UTC)
         async with self.sessions() as s, s.begin():
-            rows = (await s.execute(select(Approval).where(Approval.status == "PENDING", Approval.expires_at < now)
-                                    .with_for_update(skip_locked=True))).scalars().all()
+            # PENDING past its deadline, or already marked EXPIRED by a late decision whose ADK run is unanswered
+            rows = (await s.execute(select(Approval).where(
+                ((Approval.status == "PENDING") & (Approval.expires_at < now))
+                | ((Approval.status == "EXPIRED") & Approval.decided_at.is_(None)))
+                .with_for_update(skip_locked=True))).scalars().all()
             expired = []
             for ap in rows:
-                ap.status = "EXPIRED"
-                audit(s, actor="system", actor_type="system", action="APPROVAL_EXPIRED", entity_type="approval",
-                      entity_id=ap.id, correlation_id=ap.correlation_id)
+                if ap.status == "PENDING":
+                    audit(s, actor="system", actor_type="system", action="APPROVAL_EXPIRED", entity_type="approval",
+                          entity_id=ap.id, correlation_id=ap.correlation_id)
+                ap.status, ap.reviewer, ap.decided_at = "EXPIRED", "system", now
                 inc = await s.get(Incident, ap.incident_id)
                 if inc is not None and inc.status == "AWAITING_APPROVAL":
                     inc.status = "OPEN"

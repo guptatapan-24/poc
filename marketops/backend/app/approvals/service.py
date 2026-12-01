@@ -27,6 +27,7 @@ class ApprovalError(Exception):
 
 async def decide(sessions: async_sessionmaker[AsyncSession], publisher: Publisher, approval_id: str, *, approve: bool,
                  reviewer: str, note: str | None = None) -> Approval:
+    failure: ApprovalError | None = None  # raised after commit, so its audit entry / EXPIRED status are kept
     async with sessions() as s, s.begin():
         user = (await s.execute(select(User).where(User.username == reviewer))).scalar_one_or_none()
         if user is None:
@@ -34,7 +35,10 @@ async def decide(sessions: async_sessionmaker[AsyncSession], publisher: Publishe
         if user.role not in APPROVER_ROLES:
             audit(s, actor=reviewer, actor_type="human", action="APPROVAL_DECISION_FORBIDDEN", entity_type="approval",
                   entity_id=approval_id, role=user.role)
-            raise ApprovalError("forbidden", f"{reviewer} ({user.role}) may not decide approvals.", 403)
+            failure = ApprovalError("forbidden", f"{reviewer} ({user.role}) may not decide approvals.", 403)
+    if failure:
+        raise failure
+    async with sessions() as s, s.begin():
         approval = (await s.execute(select(Approval).where(Approval.id == approval_id).with_for_update())).scalar_one_or_none()
         if approval is None:
             raise ApprovalError("not_found", "No such approval.", 404)
@@ -45,17 +49,21 @@ async def decide(sessions: async_sessionmaker[AsyncSession], publisher: Publishe
             approval.status = "EXPIRED"
             audit(s, actor="system", actor_type="system", action="APPROVAL_EXPIRED", entity_type="approval",
                   entity_id=approval.id, correlation_id=approval.correlation_id)
-            raise ApprovalError("expired", "This approval request has expired.")
-        approval.status = "APPROVED" if approve else "REJECTED"
-        approval.reviewer, approval.decision_note, approval.decided_at = reviewer, note, now
-        incident = await s.get(Incident, approval.incident_id, with_for_update=True)
-        if incident is not None and not approve:
-            incident.status = "OPEN"
-            incident.updated_at = now
-        audit(s, actor=reviewer, actor_type="human", action="APPROVAL_APPROVED" if approve else "APPROVAL_REJECTED",
-              entity_type="approval", entity_id=approval.id, correlation_id=approval.correlation_id,
-              incident_id=approval.incident_id, action_type=approval.action_type, target_id=approval.target_id, note=note)
+            failure = ApprovalError("expired", "This approval request has expired.")
+        else:
+            approval.status = "APPROVED" if approve else "REJECTED"
+            approval.reviewer, approval.decision_note, approval.decided_at = reviewer, note, now
+            incident = await s.get(Incident, approval.incident_id, with_for_update=True)
+            if incident is not None and not approve:
+                incident.status = "OPEN"
+                incident.updated_at = now
+            audit(s, actor=reviewer, actor_type="human", action="APPROVAL_APPROVED" if approve else "APPROVAL_REJECTED",
+                  entity_type="approval", entity_id=approval.id, correlation_id=approval.correlation_id,
+                  incident_id=approval.incident_id, action_type=approval.action_type, target_id=approval.target_id,
+                  note=note)
         snapshot = _copy(approval)
+    if failure:
+        raise failure
     event = make_event("ApprovalDecided", ApprovalDecidedPayload(
         approval_id=snapshot.id, incident_id=snapshot.incident_id, decision=snapshot.status,  # type: ignore[arg-type]
         reviewer=reviewer, note=note), source="approval-service", correlation_id=snapshot.correlation_id)

@@ -177,6 +177,6 @@ class AgentRuntime:
         log_fields(log, logging.INFO if not error else logging.ERROR, "agent run finished", agent=self.agent_id,
                    adk_run_id=run.id if run else None, adk_status=run.status if run else None, duration_ms=duration,
                    tool_calls=summary["tool_calls"], denied=len(summary["denied"]), error=error)
-        if run is None:
-            raise RuntimeError(error or "agent run failed")
+        if run is None:  # the caller re-raises the original exception, keeping its type (e.g. adk Conflict)
+            return None  # type: ignore[return-value]
         return RunOutcome(run=run, execution_id=execution_id, denied=summary["denied"], tool_results=summary["tool_names"])
