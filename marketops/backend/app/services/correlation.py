@@ -1,7 +1,7 @@
 """Deterministic incident correlation and policy. The coordinator's LLM explains and investigates; the decision of
 which alerts belong together, how severe the incident is and which action the policy allows is made here.
 
-Matching (first hit wins), among incidents that are still open and saw an alert within the window:
+Matching (first hit wins), among incidents that are open (or MITIGATED) and saw an alert within the window:
   1. the same correlation id (one causal chain, e.g. one crash scenario),
   2. the same affected strategy,
   3. an overlapping symbol (market/risk incidents only).
@@ -17,6 +17,8 @@ from datetime import datetime, timedelta
 from app.events.schemas import SEVERITY_RANK, ActionType, Severity, max_severity
 
 OPEN_STATUSES = ("OPEN", "INVESTIGATING", "AWAITING_APPROVAL")
+#: a recently mitigated incident still absorbs follow-up alerts (post-mitigation context), instead of a duplicate
+MATCHABLE_STATUSES = (*OPEN_STATUSES, "MITIGATED")
 RISK_ACTION_TYPES = {"EXPOSURE_LIMIT_BREACH", "DRAWDOWN_BREACH"}
 
 
@@ -75,7 +77,7 @@ def family(kind: str) -> str:
 
 
 def find_match(signal: Signal, incidents: list[IncidentView], window_seconds: int) -> IncidentView | None:
-    live = [i for i in incidents if i.status in OPEN_STATUSES
+    live = [i for i in incidents if i.status in MATCHABLE_STATUSES
             and signal.ts - i.last_alert_at <= timedelta(seconds=window_seconds)
             and (i.category == "EXECUTION") == (family(signal.kind) == "EXECUTION")]
     for i in live:

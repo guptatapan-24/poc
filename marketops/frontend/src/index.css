@@ -1,0 +1,28 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Dark operations theme. Chart ink and series slots follow the validated dark palette (surface #191919). */
+:root {
+  color-scheme: dark;
+  --page: 11 11 11;          /* #0b0b0b */
+  --surface: 25 25 25;       /* #191919 chart surface */
+  --raised: 34 34 34;
+  --line: 48 48 48;          /* #303030 gridline / hairline */
+  --axis: 71 71 71;          /* #474747 */
+  --ink: 239 239 239;        /* #efefef */
+  --muted: 156 156 156;      /* #9c9c9c */
+  --faint: 110 110 110;
+  --accent: 51 140 237;      /* #338ced series 1 */
+  --good: 10 172 35;         /* status */
+  --warn: 251 179 21;
+  --serious: 241 138 89;
+  --critical: 220 60 61;
+  --up: 83 197 86;           /* delta-up text */
+}
+
+body { @apply bg-page text-ink font-sans antialiased; }
+.num { font-variant-numeric: tabular-nums; }
+table th { @apply text-left font-medium text-muted text-xs uppercase tracking-wide; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: rgb(var(--line)); border-radius: 4px; }

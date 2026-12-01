@@ -31,7 +31,7 @@ from app.events import topics
 from app.events.schemas import SEVERITY_RANK, ApprovalRequestedPayload, EventEnvelope, Severity, make_event
 from app.models import Approval, Incident, IncidentAlert, Order, Strategy
 from app.services.audit import audit
-from app.services.correlation import OPEN_STATUSES, IncidentView, Signal, assess, find_match
+from app.services.correlation import MATCHABLE_STATUSES, IncidentView, Signal, assess, find_match
 
 log = logging.getLogger("marketops.incident_coordinator")
 ALERT_EVENTS = {"MarketAnomalyDetected", "RiskAlert", "OrderExecutionDelayed", "ExecutionAlert"}
@@ -98,7 +98,7 @@ class IncidentCoordinatorWorker(AgentWorker):
                 if (await s.execute(select(IncidentAlert.id).where(IncidentAlert.alert_event_id == event.event_id))).first():
                     return None  # already correlated: duplicate delivery
                 since = datetime.now(UTC) - timedelta(seconds=self.settings.correlation_window_seconds)
-                rows = (await s.execute(select(Incident).where(Incident.status.in_(OPEN_STATUSES),
+                rows = (await s.execute(select(Incident).where(Incident.status.in_(MATCHABLE_STATUSES),
                                                                Incident.last_alert_at >= since)
                                         .order_by(Incident.created_at))).scalars().all()
                 views = [IncidentView(i.id, i.status, i.category, i.correlation_id, i.affected_strategy_id,

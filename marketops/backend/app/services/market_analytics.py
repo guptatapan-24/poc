@@ -6,7 +6,8 @@ Per symbol, a rolling window (default 10 minutes) of (time, price, volume) gives
 - VOLATILITY: realised volatility of the last 20 log returns over the baseline volatility of the rest of the window.
 Signals that fire on the same tick for the same symbol are merged into one finding. A symbol is quiet for
 `cooldown` seconds after a finding, unless the severity escalates, or a price move appears at the same severity as an
-earlier volume or volatility finding (the move is what risk needs to know about).
+earlier volume or volatility finding (the move is what risk needs to know about). An ongoing condition is reported
+once: after the cooldown it is reported again only if it escalates or the move worsens by WORSENING_POINTS.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ VOLUME_THRESHOLDS = [(7.0, Severity.HIGH), (4.0, Severity.MEDIUM)]
 VOL_THRESHOLDS = [(5.0, Severity.HIGH), (3.0, Severity.MEDIUM)]
 MIN_SAMPLES = 30
 RECENT_RETURNS = 20
+WORSENING_POINTS = 1.5        # percentage points a reported move must worsen by to be reported again
 PRIORITY = {"PRICE_MOVE": 3, "VOLATILITY": 2, "VOLUME_SPIKE": 1}
 
 
@@ -82,6 +84,7 @@ class _Series:
     last_alert_at: float = -1e18
     last_severity: Severity | None = None
     last_type: str | None = None
+    last_change: float = 0.0
 
 
 class AnomalyDetector:
@@ -98,23 +101,27 @@ class AnomalyDetector:
     def observe(self, symbol: str, ts: float, price: float, volume: int) -> Finding | None:
         self.add(symbol, ts, price, volume)
         finding = self.evaluate(symbol)
-        if finding is None:
-            return None
         s = self.series[symbol]
+        if finding is None:  # the condition is over: the next one is a new event (still subject to the cooldown)
+            s.last_severity, s.last_type, s.last_change = None, None, 0.0
+            return None
         escalated = s.last_severity is not None and (
             SEVERITY_RANK[finding.severity] > SEVERITY_RANK[s.last_severity]
             or (SEVERITY_RANK[finding.severity] == SEVERITY_RANK[s.last_severity]
                 and PRIORITY[finding.anomaly_type] > PRIORITY.get(s.last_type or "", 0)))
-        if ts - s.last_alert_at < self.cooldown and not escalated:
+        # an ongoing condition is reported once; again only if it escalates or the move worsens materially
+        worse = abs(finding.price_change_percent) >= abs(s.last_change) + WORSENING_POINTS
+        if not escalated and (ts - s.last_alert_at < self.cooldown or (s.last_severity is not None and not worse)):
             return None
         s.last_alert_at, s.last_severity, s.last_type = ts, finding.severity, finding.anomaly_type
+        s.last_change = finding.price_change_percent
         return finding
 
-    def remember(self, symbol: str, ts: float, severity: Severity, anomaly_type: str) -> None:
+    def remember(self, symbol: str, ts: float, severity: Severity, anomaly_type: str, change: float = 0.0) -> None:
         """Restore cooldown state after a restart, so stored ticks are not re-reported as a new anomaly."""
         s = self.series.setdefault(symbol, _Series())
         if ts >= s.last_alert_at:
-            s.last_alert_at, s.last_severity, s.last_type = ts, severity, anomaly_type
+            s.last_alert_at, s.last_severity, s.last_type, s.last_change = ts, severity, anomaly_type, change
 
     def evaluate(self, symbol: str) -> Finding | None:
         s = self.series.get(symbol)

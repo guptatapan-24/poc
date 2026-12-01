@@ -51,7 +51,8 @@ class MarketAgentWorker(AgentWorker):
         for sym, ts, price, volume in rows:
             self.detector.add(sym, ts.timestamp(), float(price), int(volume))
         for a in recent:  # what was already reported stays reported
-            self.detector.remember(a.symbol, a.detected_at.timestamp(), Severity(a.severity), a.anomaly_type)
+            self.detector.remember(a.symbol, a.detected_at.timestamp(), Severity(a.severity), a.anomaly_type,
+                                  (a.metrics or {}).get("price_change_percent") or 0.0)
 
     async def handle(self, event: EventEnvelope) -> None:
         tick: MarketTick = event.typed()
