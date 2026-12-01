@@ -30,12 +30,12 @@ class ActionError(Exception):
     pass
 
 
-def action_event(event_type: str, action: Action, *, error: str | None = None) -> Any:
+def action_event(event_type: str, action: Action, *, error: str | None = None, source: str = "action-service") -> Any:
     return make_event(event_type, ActionPayload(action_id=action.id, approval_id=action.approval_id,
                                                 incident_id=action.incident_id, action_type=ActionType(action.action_type),
                                                 params=action.params or {}, status=action.status, result=action.result,
                                                 error=error),
-                      source="action-service", correlation_id=action.correlation_id)
+                      source=source, correlation_id=action.correlation_id)
 
 
 async def create_for_approval(s: AsyncSession, approval: Approval) -> tuple[Action, bool]:

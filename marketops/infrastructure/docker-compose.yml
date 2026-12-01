@@ -1,5 +1,23 @@
-# Local infrastructure for MarketOps: Redpanda (Kafka API) and PostgreSQL.
-# The backend services run on the host with uv (see README "Quickstart").
+# MarketOps: the whole stack.
+#   docker compose -f infrastructure/docker-compose.yml up -d --build      -> dashboard on http://localhost:5173
+# Infrastructure only (run the Python services on the host with uv):
+#   docker compose -f infrastructure/docker-compose.yml up -d redpanda postgres
+name: marketops
+
+x-backend: &backend
+  build: { context: ../.., dockerfile: marketops/backend/Dockerfile }
+  image: marketops-backend
+  env_file: [{ path: ../.env, required: false }]
+  environment: &backend-env
+    DATABASE_URL: postgresql+asyncpg://marketops:marketops@postgres:5432/marketops
+    KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+    MARKETOPS_ADK_STATE_DIR: /data/adk
+  volumes: [adk-state:/data/adk]
+  restart: unless-stopped
+  depends_on:
+    migrate: { condition: service_completed_successfully }
+    redpanda: { condition: service_healthy }
+
 services:
   redpanda:
     image: redpandadata/redpanda:v24.2.7
@@ -9,26 +27,59 @@ services:
       - --smp 1
       - --memory 512M
       - --overprovisioned
-      - --kafka-addr PLAINTEXT://0.0.0.0:19092
-      - --advertise-kafka-addr PLAINTEXT://localhost:19092
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
     ports: ["19092:19092"]
     healthcheck:
-      test: ["CMD", "rpk", "cluster", "health", "-X", "brokers=localhost:19092"]
+      test: ["CMD", "rpk", "cluster", "health", "--exit-when-healthy", "-X", "brokers=localhost:9092"]
       interval: 5s
-      retries: 20
+      retries: 30
 
   postgres:
     image: postgres:16
-    environment:
-      POSTGRES_USER: marketops
-      POSTGRES_PASSWORD: marketops
-      POSTGRES_DB: marketops
+    environment: { POSTGRES_USER: marketops, POSTGRES_PASSWORD: marketops, POSTGRES_DB: marketops }
     ports: ["5432:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U marketops"]
       interval: 5s
-      retries: 20
+      retries: 30
+
+  migrate:
+    <<: *backend
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on: { postgres: { condition: service_healthy } }
+
+  api:
+    <<: *backend
+    ports: ["8000:8000"]
+  simulator:
+    <<: *backend
+    command: ["python", "-m", "app.workers", "simulator"]
+  market-agent:
+    <<: *backend
+    command: ["python", "-m", "app.workers", "market-agent"]
+  risk-agent:
+    <<: *backend
+    command: ["python", "-m", "app.workers", "risk-agent"]
+  execution-agent:
+    <<: *backend
+    command: ["python", "-m", "app.workers", "execution-agent"]
+  incident-coordinator:
+    <<: *backend
+    command: ["python", "-m", "app.workers", "incident-coordinator"]
+  action-service:
+    <<: *backend
+    command: ["python", "-m", "app.workers", "action-service"]
+
+  dashboard:
+    build: { context: ../frontend }
+    image: marketops-dashboard
+    ports: ["5173:80"]
+    depends_on: [api]
+    restart: unless-stopped
 
 volumes:
   pgdata:
+  adk-state:

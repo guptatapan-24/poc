@@ -1,0 +1,8 @@
+**/.venv
+**/node_modules
+**/.adk-state
+**/.adk
+**/__pycache__
+**/dist
+.git
+**/.env

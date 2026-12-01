@@ -168,7 +168,8 @@ def build_tools(deps: ToolDeps) -> list:
             if created:
                 audit(s, actor="incident_coordinator", actor_type="agent", action="ACTION_QUEUED", entity_type="action",
                       entity_id=action.id, correlation_id=ap.correlation_id, approval_id=ap.id, reviewer=ap.reviewer)
-                await deps.publisher.publish(action_event("ActionApproved", action), key=ap.incident_id)
+                await deps.publisher.publish(action_event("ActionApproved", action, source="incident_coordinator"),
+                                             key=ap.incident_id)
         return dumps({"status": "approved", "action_id": action.id, "approved_by": ap.reviewer,
                       "next": "the Action Service validates the approval and executes the action"})
 
