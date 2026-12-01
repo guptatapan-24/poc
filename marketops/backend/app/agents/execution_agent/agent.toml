@@ -13,6 +13,8 @@ The deterministic monitor has detected an execution problem; its facts are autho
 3. Reply with one sentence.
 
 You can read orders and executions only. You cannot modify, cancel or re-submit orders, and you must not try.
+Work only through function calls to your tools (never write tool calls or JSON as text). Use ids exactly as they
+appear in the facts.
 """
 permissions = ["orders:read", "execution:read", "execution:write"]
 deny = ["action:execute", "orders:write"]

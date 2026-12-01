@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextvars import ContextVar
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -33,6 +34,9 @@ from app.services.audit import audit
 log = logging.getLogger("marketops.adk")
 KEEP_TYPES = {"run.start", "run.end", "tool.call", "tool.denied", "authz", "approval.requested", "approval.answered",
               "model.call", "limit.reached", "limit.warning", "turn.failed", "stall", "resume", "run.paused"}
+#: The run's analysis source, read by tools while it runs ("llm:<model>", "offline-policy", ...).
+ANALYSIS_SOURCE: ContextVar[str] = ContextVar("analysis_source", default="offline-policy")
+OK_STATUSES = ("done", "waiting_approval", "idle")
 STATUS_MAP = {"done": "SUCCEEDED", "waiting_approval": "WAITING_APPROVAL", "failed": "FAILED", "stopped": "FAILED",
               "cancelled": "FAILED", "paused": "FAILED", "idle": "SUCCEEDED", "running": "RUNNING"}
 
@@ -43,6 +47,7 @@ class RunOutcome:
     execution_id: int
     denied: list[dict[str, Any]]
     tool_results: list[str]
+    fallback: bool = False
 
 
 def summarize(events: list[dict[str, Any]]) -> dict[str, Any]:
@@ -63,6 +68,14 @@ def summarize(events: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 class AgentRuntime:
+    """One ADK agent (from its TOML) as MarketOps runs it.
+
+    Live mode: `agent` uses the model the ADK resolves (an LLM). A second ADK agent from the same TOML, `fallback`,
+    uses the offline policy model; a live run that fails (provider error, rate limit, malformed tool call, a limit)
+    is run again on it, so the pipeline never stalls on the LLM. Both are full ADK agents: same permissions, same
+    approval interrupt, own checkpoints. Every analysis says which one wrote it (`ANALYSIS_SOURCE`).
+    """
+
     def __init__(self, agent_id: str, config_path: Path, tools: Iterable[Any], *, settings: Settings,
                  sessions: async_sessionmaker[AsyncSession], offline_policy: Callable[[Conversation], Any],
                  state_suffix: str = "", force_offline: bool = False) -> None:
@@ -70,31 +83,53 @@ class AgentRuntime:
         self.sessions = sessions
         self.config_path = config_path
         self.llm_mode = "offline" if force_offline else settings.resolved_llm_mode
-        model = PolicyModel(policy=offline_policy, model_name=f"offline-policy:{agent_id}") if self.llm_mode == "offline" else None
-        state_dir = Path(settings.adk_state_dir) / f"{agent_id}{state_suffix}"
-        self.agent = Agent.from_file(config_path, tools=list(tools), model=model, state_dir=state_dir)
-        if model is not None:
-            self.model_label = f"offline-policy (rule-based, no LLM) via ADK ScriptedModel"
+        tools = list(tools)
+        root = Path(settings.adk_state_dir)
+        offline = PolicyModel(policy=offline_policy, model_name=f"offline-policy:{agent_id}")
+        self.offline_label = "offline-policy (rule-based, no LLM) via ADK ScriptedModel"
+        if self.llm_mode == "offline":
+            self.agent = Agent.from_file(config_path, tools=tools, model=offline, state_dir=root / f"{agent_id}{state_suffix}")
+            self.fallback: Agent | None = None
+            self.model_label = self.offline_label
         else:
+            self.agent = Agent.from_file(config_path, tools=tools, state_dir=root / f"{agent_id}{state_suffix}")
+            self.fallback = Agent.from_file(config_path, tools=tools, model=offline,
+                                            state_dir=root / f"{agent_id}{state_suffix}-fallback")
             try:
                 self.model_label = resolve_id(self.agent.spec.model)
-            except Exception as e:  # noqa: BLE001 - reported in the registry, the run itself will fail loudly
+            except Exception as e:  # noqa: BLE001 - reported in the registry; runs then use the fallback
                 self.model_label = f"unresolved ({e})"
 
     @property
     def spec(self) -> Any:
         return self.agent.spec
 
+    def source_label(self, fallback: bool) -> str:
+        if fallback:
+            return "offline-policy (llm fallback)"
+        return "offline-policy" if self.llm_mode == "offline" else f"llm:{self.model_label.partition(':')[2] or self.model_label}"
+
+    def owner(self, run_id: str) -> tuple[Agent, bool]:
+        """The ADK agent whose state holds this run (the live one or the fallback)."""
+        if self.fallback is not None and self.agent.get(run_id) is None and self.fallback.get(run_id) is not None:
+            return self.fallback, True
+        return self.agent, False
+
+    def get_run(self, run_id: str) -> Any:
+        agent, _ = self.owner(run_id)
+        return agent.get(run_id)
+
     async def register(self, *, name: str, description: str) -> None:
         caps = await self.agent.capabilities()
         tools = [{"name": t["name"], "requires": t["requires"], "needs_approval": t["needs_approval"], "source": t["source"]}
                  for t in caps["tools"] if t["source"] == "custom"]
         spec = self.spec
+        model = self.model_label + (f" · fallback: offline policy" if self.fallback is not None else "")
         values = dict(name=name, description=description, config_path=str(self.config_path.name),
                       permissions=list(spec.permissions), denied=list(spec.deny), approvals=list(spec.approvals),
                       limits={"max_steps": spec.limits.max_steps, "max_seconds": spec.limits.max_seconds,
                               "stall_seconds": spec.limits.stall_seconds},
-                      tools=tools, model=self.model_label, llm_mode=self.llm_mode, status="IDLE",
+                      tools=tools, model=model, llm_mode=self.llm_mode, status="IDLE",
                       last_heartbeat=datetime.now(UTC))
         async with self.sessions() as s, s.begin():
             await s.execute(insert(AgentRecord).values(id=self.agent_id, **values)
@@ -108,38 +143,70 @@ class AgentRuntime:
             await s.execute(update(AgentRecord).where(AgentRecord.id == self.agent_id).values(**values))
 
     async def run(self, text: str, *, purpose: str, trigger_event_id: str | None = None,
-                  correlation_id: str | None = None, deny: Iterable[str] = ()) -> RunOutcome:
-        execution_id = await self._open(purpose, trigger_event_id, correlation_id)
+                  correlation_id: str | None = None, deny: Iterable[str] = (), use_fallback: bool = False) -> RunOutcome:
+        """One ADK run. Live mode: on failure, the same input runs again on the offline fallback agent."""
+        deny = list(deny)
+        if not use_fallback or self.fallback is None:
+            try:
+                outcome = await self._run_on(self.agent, False, text, purpose, trigger_event_id, correlation_id, deny)
+            except Exception:
+                if self.fallback is None:
+                    raise
+                log.exception("live run failed; running it on the offline fallback")
+            else:
+                if self.fallback is None or outcome.run.status in OK_STATUSES:
+                    return outcome
+                log_fields(log, logging.WARNING, "live run ended badly; running it on the offline fallback",
+                           agent=self.agent_id, adk_status=outcome.run.status, stop_reason=outcome.run.stop_reason)
+        return await self._run_on(self.fallback or self.agent, self.fallback is not None, text, purpose,
+                                  trigger_event_id, correlation_id, deny)
+
+    async def _run_on(self, agent: Agent, fallback: bool, text: str, purpose: str, trigger_event_id: str | None,
+                      correlation_id: str | None, deny: list[str]) -> RunOutcome:
+        label = self.offline_label if fallback else self.model_label
+        execution_id = await self._open(purpose + (" (offline fallback)" if fallback else ""), trigger_event_id,
+                                        correlation_id, model=label)
         started = time.monotonic()
+        token = ANALYSIS_SOURCE.set(self.source_label(fallback))
         try:
-            run = await self.agent.arun(text, meta={"purpose": purpose, "correlation_id": correlation_id,
-                                                    "trigger_event_id": trigger_event_id}, deny=list(deny))
+            run = await agent.arun(text, meta={"purpose": purpose, "correlation_id": correlation_id,
+                                               "trigger_event_id": trigger_event_id}, deny=deny)
         except Exception as e:
-            await self._close(execution_id, None, started, error=f"{type(e).__name__}: {e}")
+            await self._close(agent, execution_id, None, started, error=f"{type(e).__name__}: {e}")
             raise
-        return await self._close(execution_id, run, started)
+        finally:
+            ANALYSIS_SOURCE.reset(token)
+        outcome = await self._close(agent, execution_id, run, started)
+        outcome.fallback = fallback
+        return outcome
 
     async def resume_approval(self, run_id: str, approval_id: str, decision: str, *, by: str, note: str | None,
                               correlation_id: str | None) -> RunOutcome:
-        """Native ADK human-in-the-loop: answer the interrupt and continue the run from its checkpoint."""
+        """Native ADK human-in-the-loop: answer the interrupt and continue the run from its checkpoint, on whichever
+        ADK agent (live or fallback) owns the run."""
+        agent, fallback = self.owner(run_id)
         async with self.sessions() as s, s.begin():  # the interrupted execution is now answered
             await s.execute(update(AgentExecution).where(AgentExecution.adk_run_id == run_id,
                                                          AgentExecution.status == "WAITING_APPROVAL")
                             .values(status="RESUMED", stop_reason=f"human decision: {decision} by {by}"))
-        execution_id = await self._open(f"approval_{decision}", None, correlation_id, adk_run_id=run_id)
+        execution_id = await self._open(f"approval_{decision}", None, correlation_id, adk_run_id=run_id,
+                                        model=self.offline_label if fallback else self.model_label)
         started = time.monotonic()
+        token = ANALYSIS_SOURCE.set(self.source_label(fallback))
         try:
-            run = await self.agent.aapprove(run_id, approval_id, decision, by=by, note=note)
+            run = await agent.aapprove(run_id, approval_id, decision, by=by, note=note)
         except Exception as e:
-            await self._close(execution_id, None, started, error=f"{type(e).__name__}: {e}")
+            await self._close(agent, execution_id, None, started, error=f"{type(e).__name__}: {e}")
             raise
-        return await self._close(execution_id, run, started, since_resume=True)
+        finally:
+            ANALYSIS_SOURCE.reset(token)
+        return await self._close(agent, execution_id, run, started, since_resume=True)
 
     async def _open(self, purpose: str, trigger_event_id: str | None, correlation_id: str | None,
-                    adk_run_id: str | None = None) -> int:
+                    adk_run_id: str | None = None, model: str | None = None) -> int:
         async with self.sessions() as s, s.begin():
             row = AgentExecution(agent_id=self.agent_id, purpose=purpose, trigger_event_id=trigger_event_id,
-                                 correlation_id=correlation_id, status="RUNNING", model=self.model_label,
+                                 correlation_id=correlation_id, status="RUNNING", model=model or self.model_label,
                                  adk_run_id=adk_run_id)
             s.add(row)
             await s.execute(update(AgentRecord).where(AgentRecord.id == self.agent_id).values(
@@ -147,11 +214,11 @@ class AgentRuntime:
             await s.flush()
             return row.id
 
-    async def _close(self, execution_id: int, run: RunRecord | None, started: float, *, error: str | None = None,
-                     since_resume: bool = False) -> RunOutcome:
+    async def _close(self, agent: Agent, execution_id: int, run: RunRecord | None, started: float, *,
+                     error: str | None = None, since_resume: bool = False) -> RunOutcome:
         now = datetime.now(UTC)
         duration = int((time.monotonic() - started) * 1000)
-        events = self.agent.events(run.id) if run else []
+        events = agent.events(run.id) if run else []
         if since_resume and events:  # only this resume's slice of the run's event log
             last_start = max((i for i, e in enumerate(events) if e["type"] == "resume" or e["type"] == "approval.answered"),
                              default=0)

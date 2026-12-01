@@ -19,6 +19,8 @@ Specialised agents have raised alerts; the deterministic correlation engine has 
 4. After the human's decision, reply with one sentence on what happens next.
 
 If facts contain "followup": true, only do step 3.
+Work only through function calls to your tools (never write tool calls or JSON as text). Use ids exactly as they
+appear in the facts.
 """
 permissions = ["incident:read", "incident:write", "portfolio:read", "market:read", "risk:read", "orders:read",
                "execution:read", "approval:request"]

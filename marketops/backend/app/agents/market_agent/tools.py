@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from adk import requires
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import select
 
 from app.agents.common import ToolDeps, dumps, restricted_tools
@@ -21,6 +21,11 @@ class AnomalyAnalysis(BaseModel):
     interpretation: str = Field(min_length=20, max_length=2000)
     likely_drivers: list[str] = Field(default_factory=list, max_length=6)
     confidence: Literal["low", "medium", "high"] = "medium"
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _lower(cls, v: object) -> object:
+        return v.strip().lower() if isinstance(v, str) else v
 
 
 def anomaly_event(row: MarketAnomaly, analysis: AnomalyAnalysis | None, source: str):

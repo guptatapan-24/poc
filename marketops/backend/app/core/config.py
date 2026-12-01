@@ -57,7 +57,47 @@ class Settings(BaseSettings):
         live = any(os.environ.get(k) for k in ("ADK_MODEL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"))
         return "live" if live else "offline"
 
+    @property
+    def llm_provider(self) -> str:
+        if self.resolved_llm_mode == "offline":
+            return "offline-policy"
+        if os.environ.get("OPENAI_BASE_URL", "").startswith(GROQ_BASE_URL):
+            return "groq"
+        return "anthropic" if os.environ.get("ANTHROPIC_API_KEY") else "openai-compatible"
+
+
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+#: Groq models per ADK tier. The coordinator ("high") gets the larger model; the frequent market, risk and execution
+#: runs ("mid", "low") the fast one, which also has a much larger daily token allowance on Groq's free tier.
+GROQ_DEFAULT_TIERS = {"HIGH": "llama-3.3-70b-versatile", "MID": "llama-3.1-8b-instant", "LOW": "llama-3.1-8b-instant"}
+
+
+def load_environment() -> None:
+    """Make the LLM configuration visible to the ADK, which reads os.environ (not our Settings).
+
+    1. Variables from `.env` files are copied into os.environ (real environment variables win).
+    2. GROQ_API_KEY: Groq speaks the OpenAI API, so it is mapped onto the ADK's OpenAI-compatible provider
+       (OPENAI_API_KEY + OPENAI_BASE_URL + ADK_MODEL_<TIER>), unless an OpenAI/Anthropic key or ADK_MODEL is set
+       explicitly. GROQ_MODEL_HIGH / _MID / _LOW override the models. Application-level mapping; the ADK is unchanged.
+    """
+    from dotenv import dotenv_values
+
+    for candidate in (Path.cwd() / ".env", Path.cwd().parent / ".env", BACKEND_DIR.parent / ".env"):
+        if candidate.is_file():
+            for key, value in dotenv_values(candidate).items():
+                if value is not None and key not in os.environ:
+                    os.environ[key] = value
+    groq = os.environ.get("GROQ_API_KEY")
+    explicit = any(os.environ.get(k) for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ADK_MODEL"))
+    if groq and not explicit:
+        os.environ["OPENAI_API_KEY"] = groq
+        os.environ.setdefault("OPENAI_BASE_URL", GROQ_BASE_URL)
+        for tier, model in GROQ_DEFAULT_TIERS.items():
+            chosen = os.environ.get(f"GROQ_MODEL_{tier}") or model
+            os.environ.setdefault(f"ADK_MODEL_{tier}", f"openai:{chosen}")
+
 
 @lru_cache
 def get_settings() -> Settings:
+    load_environment()
     return Settings()

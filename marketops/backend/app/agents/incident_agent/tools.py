@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from adk import requires
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import select
 
 from app.agents.common import ToolDeps, dumps, restricted_tools
@@ -28,6 +28,11 @@ class IncidentReport(BaseModel):
     recommended_actions: list[str] = Field(default_factory=list, max_length=6)
     confidence: Literal["low", "medium", "high"] = "medium"
 
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _lower(cls, v: object) -> object:
+        return v.strip().lower() if isinstance(v, str) else v
+
 
 class ActionProposal(BaseModel):
     incident_id: str
@@ -36,6 +41,16 @@ class ActionProposal(BaseModel):
     reason: str = Field(min_length=10, max_length=2000)
     risk_assessment: str = Field(min_length=10, max_length=2000)
     new_limit: float | None = None
+
+    @field_validator("action_type", mode="before")
+    @classmethod
+    def _canonical(cls, v: object) -> object:  # models write "pause_strategy" or "Pause Strategy"
+        return v.strip().upper().replace(" ", "_").replace("-", "_") if isinstance(v, str) else v
+
+    @field_validator("target_id", "incident_id", mode="before")
+    @classmethod
+    def _strip(cls, v: object) -> object:
+        return v.strip() if isinstance(v, str) else v
 
 
 def incident_event(event_type: str, inc: Incident, alert_count: int, change: str):

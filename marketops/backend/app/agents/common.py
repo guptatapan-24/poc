@@ -22,7 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.adk.offline_model import Conversation, call
-from app.adk.runtime import AgentRuntime
+from app.adk.runtime import ANALYSIS_SOURCE, AgentRuntime
 from app.consumers.base import EventProcessor, KafkaEventConsumer
 from app.core.config import Settings
 from app.core.logging import log_fields
@@ -41,7 +41,12 @@ class ToolDeps:
     sessions: async_sessionmaker[AsyncSession]
     publisher: Publisher
     settings: Settings
-    analysis_source: str  # "llm" or "offline-policy"
+
+    @property
+    def analysis_source(self) -> str:
+        """Who wrote the analysis in the run being executed: "llm:<model>", "offline-policy" or
+        "offline-policy (llm fallback)". Set by AgentRuntime for each run."""
+        return ANALYSIS_SOURCE.get()
 
 
 def dumps(value: Any) -> str:
@@ -90,8 +95,7 @@ class AgentWorker:
 
     def __init__(self, settings: Settings, sessions: async_sessionmaker[AsyncSession], publisher: Publisher) -> None:
         self.settings, self.sessions, self.publisher = settings, sessions, publisher
-        mode = settings.resolved_llm_mode
-        self.deps = ToolDeps(sessions, publisher, settings, "llm" if mode == "live" else "offline-policy")
+        self.deps = ToolDeps(sessions, publisher, settings)
         self.config_path = Path(__file__).parent / self.package / "agent.toml"
         self.runtime = AgentRuntime(self.agent_id, self.config_path, self.tools(), settings=settings, sessions=sessions,
                                     offline_policy=self.policy())

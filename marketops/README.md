@@ -27,8 +27,9 @@ docker compose -f infrastructure/docker-compose.yml up -d --build
 Open **http://localhost:5173**, wait ~30 seconds, then: Market Monitor → Sudden crash (RELIANCE) → Approval Center →
 Approve. Details, development setup (Ubuntu and Windows) and the full walkthrough: [docs/setup-guide.md](docs/setup-guide.md).
 
-No API key is needed: without one, agents run in offline mode (below). Add `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` to
-`marketops/.env` for an LLM.
+**LLM:** put `GROQ_API_KEY=...` in `marketops/.env` (copy `.env.example`) and the agents use Groq: the Incident
+Coordinator on `llama-3.3-70b-versatile`, the other agents on `llama-3.1-8b-instant`. Anthropic and OpenAI keys work
+too. Without any key the agents run in offline mode (below).
 
 ## Why the ADK
 
@@ -112,7 +113,12 @@ event: [docs/architecture.md](docs/architecture.md).
 
 Every scenario can be triggered from the **Reliability Lab** page and is covered by the tests.
 
-## Offline mode
+## LLM mode and the offline fallback
+
+With a key, each agent's ADK run uses the LLM. If a live run fails (rate limit, provider error, a malformed tool
+call), the same run is repeated by a second ADK agent from the same TOML that uses the offline policy, so an incident
+never stalls on the LLM; its output is labelled `offline-policy (llm fallback)`. Everything the LLM writes is labelled
+`llm:<model>`.
 
 Without an API key, each agent's model is a rule-based policy (a subclass of the ADK's own `ScriptedModel`) that
 calls the same tools an LLM would, through the real ADK graph: permissions, interrupts, checkpoints and telemetry are
@@ -152,6 +158,7 @@ rules; a Kafka round trip with a consumer restart. See [docs/setup-guide.md](doc
 - The simulation compresses time (e.g. an order is "delayed" after 45 s, not 15 minutes; configurable).
 - One partition consumer per agent type is enough here; horizontal scaling would work per partition but was not load
   tested.
-- **Live LLM mode has not been exercised yet.** It uses the same tools, prompts and ADK wiring, and model resolution is
-  the ADK's own, but every verification so far (tests and the demos) ran in offline mode. Expect to tune prompts once
-  a real model is plugged in.
+- **Live LLM mode (Groq) has not been run against Groq by the author.** The wiring is the ADK's own OpenAI-compatible
+  provider, and a failed live run falls back to the offline policy, but prompts may need tuning for a given model.
+  Groq's free tier has low per-minute and per-day token limits: expect some runs to show "(offline fallback)" under
+  load.

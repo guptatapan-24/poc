@@ -90,7 +90,7 @@ async def test_market_crash_end_to_end(db, settings, publisher):
         assert ap.status == "PENDING" and ap.action_type == "PAUSE_STRATEGY" and ap.target_id == "STRAT-MR-01"
         waiting = (await s.execute(select(AgentExecution).where(AgentExecution.adk_run_id == ap.adk_run_id))).scalar_one()
         assert waiting.status == "WAITING_APPROVAL"
-    assert coord.runtime.agent.get(ap.adk_run_id).status == "waiting_approval"  # the ADK's own record
+    assert coord.runtime.get_run(ap.adk_run_id).status == "waiting_approval"  # the ADK's own record
     assert publisher.of_type("ApprovalRequested")[0].payload["approval_id"] == ap.id
     async with db() as s:
         assert (await s.get(Strategy, "STRAT-MR-01")).status == "ACTIVE"  # nothing executed without a human
@@ -117,7 +117,7 @@ async def test_market_crash_end_to_end(db, settings, publisher):
                  "ACTION_QUEUED", "ACTION_EXECUTED", "INCIDENT_MITIGATED"]:
         assert step in trail, step
     assert trail.index("APPROVAL_APPROVED") < trail.index("ACTION_EXECUTED")
-    assert coord.runtime.agent.get(ap.adk_run_id).status == "done"
+    assert coord.runtime.get_run(ap.adk_run_id).status == "done"
 
     # duplicates change nothing: the same alert again, the same decision again, the same action again
     assert await coord.correlate(breach) is None
@@ -133,7 +133,7 @@ async def test_rejected_recommendation_executes_nothing(db, settings, publisher)
     await decide(db, publisher, ap.id, approve=False, reviewer="risk.manager", note="keep trading")
     await coord.on_decision(publisher.of_type("ApprovalDecided")[-1])
     assert publisher.of_type("ActionApproved") == []
-    run = coord.runtime.agent.get(ap.adk_run_id)
+    run = coord.runtime.get_run(ap.adk_run_id)
     assert run.status == "done" and "rejected" in run.output
     async with db() as s:
         assert (await s.get(Strategy, "STRAT-MR-01")).status == "ACTIVE"

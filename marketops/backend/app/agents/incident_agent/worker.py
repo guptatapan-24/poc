@@ -186,9 +186,17 @@ class IncidentCoordinatorWorker(AgentWorker):
                 outcome = await self.runtime.run(f"{INSTRUCTION}\n{facts_block(facts)}", purpose="investigate_incident",
                                                  correlation_id=corr)
                 requested = await self.register_approvals(outcome.run, incident_id)
+                follow_facts = facts_block({**facts, "followup": True})
                 if facts["recommendation"] and not requested and not await self._already_requested(incident_id, facts):
-                    follow = await self.runtime.run(f"{FOLLOWUP}\n{facts_block({**facts, 'followup': True})}",
-                                                    purpose="request_approval_followup", correlation_id=corr)
+                    # the model did not ask: remind it once, explicitly
+                    follow = await self.runtime.run(f"{FOLLOWUP}\n{follow_facts}", purpose="request_approval_followup",
+                                                    correlation_id=corr)
+                    requested = await self.register_approvals(follow.run, incident_id)
+                if facts["recommendation"] and not requested and not await self._already_requested(incident_id, facts) \
+                        and self.runtime.fallback is not None:
+                    # still not: the offline policy asks, through the same ADK interrupt (labelled as a fallback)
+                    follow = await self.runtime.run(f"{FOLLOWUP}\n{follow_facts}", purpose="request_approval_followup",
+                                                    correlation_id=corr, use_fallback=True)
                     requested = await self.register_approvals(follow.run, incident_id)
             except Exception:  # noqa: BLE001 - the incident still gets a deterministic report
                 log.exception("investigation run failed")
@@ -266,7 +274,7 @@ class IncidentCoordinatorWorker(AgentWorker):
             ap = await s.get(Approval, p["approval_id"])
         if ap is None or not ap.adk_run_id or not ap.adk_approval_id:
             return
-        run = self.runtime.agent.get(ap.adk_run_id)
+        run = self.runtime.get_run(ap.adk_run_id)
         if run is None or run.status != "waiting_approval":
             log.info("approval %s: ADK run already answered (%s); duplicate decision ignored", ap.id,
                      run.status if run else "unknown run")

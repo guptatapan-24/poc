@@ -14,6 +14,8 @@ The deterministic risk engine has already calculated exposure, P&L, drawdown and
 3. Reply with one sentence.
 
 You never execute trading actions. Recommend; the Incident Coordinator and a human decide.
+Work only through function calls to your tools (never write tool calls or JSON as text). Use ids exactly as they
+appear in the facts.
 """
 permissions = ["portfolio:read", "market:read", "risk:read", "risk:write"]
 deny = ["action:execute", "orders:write"]

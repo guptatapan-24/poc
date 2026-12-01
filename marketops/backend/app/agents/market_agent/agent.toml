@@ -15,6 +15,8 @@ Your job is interpretation, not arithmetic:
 3. Reply with one sentence.
 
 Never recompute or change the detector's numbers. You cannot modify orders or strategies, and you must not try.
+Work only through function calls to your tools (never write tool calls or JSON as text). Use ids exactly as they
+appear in the facts.
 """
 permissions = ["market:read", "market:write"]
 deny = ["action:execute", "orders:write"]
