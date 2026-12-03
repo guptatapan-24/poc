@@ -37,6 +37,9 @@ class ActionType(StrEnum):
     CANCEL_ORDER = "CANCEL_ORDER"
     MODIFY_EXPOSURE_LIMIT = "MODIFY_EXPOSURE_LIMIT"
     EMERGENCY_STOP = "EMERGENCY_STOP"
+    ACTIVATE_STRATEGY = "ACTIVATE_STRATEGY"          # a person's request, executed only after compliance clears it
+    REBALANCE_PORTFOLIO = "REBALANCE_PORTFOLIO"      # an approved rebalance plan, executed by the OMS in phases
+    COMPLIANCE_RELEASE = "COMPLIANCE_RELEASE"        # a compliance officer releases a held intent
 
 
 class _Payload(BaseModel):
@@ -151,7 +154,10 @@ class IncidentPayload(_Payload):
 # ---- approval-events --------------------------------------------------------------------------------------------
 class ApprovalRequestedPayload(_Payload):
     approval_id: str
-    incident_id: str
+    kind: str = "INCIDENT_ACTION"
+    incident_id: str | None = None
+    subject_id: str | None = None
+    required_role: str = "risk_manager"
     action_type: ActionType
     target_id: str
     requesting_agent: str
@@ -160,7 +166,8 @@ class ApprovalRequestedPayload(_Payload):
 
 class ApprovalDecidedPayload(_Payload):
     approval_id: str
-    incident_id: str
+    kind: str = "INCIDENT_ACTION"
+    incident_id: str | None = None
     decision: Literal["APPROVED", "REJECTED"]
     reviewer: str
     note: str | None = None
@@ -170,7 +177,7 @@ class ApprovalDecidedPayload(_Payload):
 class ActionPayload(_Payload):
     action_id: str
     approval_id: str
-    incident_id: str
+    incident_id: str | None = None
     action_type: ActionType
     params: dict[str, Any]
     status: str
@@ -178,10 +185,46 @@ class ActionPayload(_Payload):
     error: str | None = None
 
 
+# ---- compliance-events ------------------------------------------------------------------------------------------
+class StrategyActivationRequestedPayload(_Payload):
+    strategy_id: str
+    approval_id: str
+    action_id: str
+    requested_by: str
+    mode: Literal["PAPER", "LIVE"] = "PAPER"
+    params: dict[str, float] = Field(default_factory=dict)
+
+
+class CompliancePayload(_Payload):
+    review_id: str
+    checkpoint: Literal["PRE_ACTIVATION", "PRE_RELEASE", "POST_EXECUTION"]
+    subject_type: str
+    subject_id: str
+    strategy_id: str | None = None
+    symbol: str | None = None
+    status: str
+    failed_rules: list[str] = Field(default_factory=list)
+    summary: str
+    approval_id: str | None = None
+    action_id: str | None = None
+
+
+# ---- portfolio-events -------------------------------------------------------------------------------------------
+class PortfolioPayload(_Payload):
+    strategy_id: str
+    plan_id: str | None = None
+    run_id: str | None = None
+    status: str | None = None
+    amount: float | None = None
+    by: str | None = None
+    summary: str = ""
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
 # ---- control ----------------------------------------------------------------------------------------------------
 class ScenarioRequested(_Payload):
     scenario: Literal["start", "stop", "normal", "crash", "volume_spike", "high_volatility", "downtrend", "recovery",
-                      "gateway_failure", "gateway_recovery"]
+                      "gateway_failure", "gateway_recovery", "poor_fills", "fills_normal"]
     symbol: str | None = None
     magnitude: float | None = None
     duration_ticks: int | None = None
@@ -225,6 +268,16 @@ PAYLOADS: dict[str, tuple[str, type[BaseModel]]] = {
     "ActionApproved": (topics.ACTION_EVENTS, ActionPayload),
     "ActionExecuted": (topics.ACTION_EVENTS, ActionPayload),
     "ActionFailed": (topics.ACTION_EVENTS, ActionPayload),
+    "StrategyActivationRequested": (topics.COMPLIANCE_EVENTS, StrategyActivationRequestedPayload),
+    "ComplianceHold": (topics.COMPLIANCE_EVENTS, CompliancePayload),
+    "ComplianceCleared": (topics.COMPLIANCE_EVENTS, CompliancePayload),
+    "ComplianceRejected": (topics.COMPLIANCE_EVENTS, CompliancePayload),
+    "ComplianceAlert": (topics.COMPLIANCE_EVENTS, CompliancePayload),
+    "RebalanceReviewRequested": (topics.PORTFOLIO_EVENTS, PortfolioPayload),
+    "CashFlowRecorded": (topics.PORTFOLIO_EVENTS, PortfolioPayload),
+    "HoldingsViabilityAssessed": (topics.PORTFOLIO_EVENTS, PortfolioPayload),
+    "RebalancePlanProposed": (topics.PORTFOLIO_EVENTS, PortfolioPayload),
+    "RebalanceRunUpdated": (topics.PORTFOLIO_EVENTS, PortfolioPayload),
     "ScenarioRequested": (topics.SIMULATION_CONTROL, ScenarioRequested),
     "AgentCommand": (topics.AGENT_COMMANDS, AgentCommand),
     "DeadLetter": (topics.DEAD_LETTER, DeadLetterPayload),

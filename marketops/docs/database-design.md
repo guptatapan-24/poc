@@ -1,7 +1,7 @@
 # Database design
 
-PostgreSQL 16, SQLAlchemy 2 models in `backend/app/models/entities.py`, one Alembic migration
-(`backend/alembic/versions/0001_initial_schema.py`). JSONB is used where the data is a document (event payloads,
+PostgreSQL 16, SQLAlchemy 2 models in `backend/app/models/entities.py`, two Alembic migrations
+(`0001_initial_schema`, `0002_compliance_and_rebalancing`). JSONB is used where the data is a document (event payloads,
 metrics, the AI investigation, telemetry summaries), relational columns everywhere else.
 
 ```mermaid
@@ -123,9 +123,14 @@ erDiagram
 | `risk_snapshots` | Equity, exposure, drawdown per strategy over time | index (strategy_id, ts) |
 | `incidents` | Incidents: severity, status, findings, policy recommendation, AI investigation | index on status, correlation id |
 | `incident_alerts` | Which alert event belongs to which incident | **unique `alert_event_id`**: an alert can never create two incidents |
-| `approvals` | Requests and decisions, linked to the ADK run waiting on them | **unique `dedupe_key`** (incident, action, target); unique (adk_run_id, adk_approval_id) |
+| `approvals` | Requests and decisions of every kind (incident action, rebalance, compliance sign-off, a PM's activation request), with the role that must decide, linked to the ADK run waiting on them | **unique `dedupe_key`** (incident, action, target); unique (adk_run_id, adk_approval_id) |
 | `actions` | Executed actions and results | **unique `approval_id`**: one action per approval |
 | `agent_executions` | One row per ADK run: status, steps, tokens, tool calls, refusals, telemetry summary | index (agent_id, started_at), adk_run_id |
+| `compliance_settings` | Compliance policy: pre-trade risk switch, live gate, registered algos, order rate, order type, slippage threshold, profile bands | PK key |
+| `restricted_securities` | The restricted list | PK symbol |
+| `compliance_reviews` | One checkpoint applied to one subject: rule results, outcome, drafted decision note, officer's decision | **unique (checkpoint, subject_type, subject_id)** |
+| `rebalance_plans` | A review: viability of every name, picks, targets, trades, suppressed trades with reasons, metrics, explanation | |
+| `rebalance_runs` | An approved plan executing: SELLING → BUYING → COMPLETE / BLOCKED, fill ratios, report | unique `plan_id` |
 | `audit_logs` | Append-only trail: actor, actor type, action, entity, correlation id, details | indexes on entity, correlation id, ts |
 
 Market ticks are high-volume: the API keeps two hours of them in `events` and `event_processing`, and a day in

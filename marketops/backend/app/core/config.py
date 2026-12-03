@@ -28,7 +28,8 @@ class Settings(BaseSettings):
     # Simulator
     sim_seed: int | None = Field(42, alias="SIM_SEED")
     sim_tick_seconds: float = Field(1.0, alias="SIM_TICK_SECONDS")
-    sim_symbols: str = Field("RELIANCE,TCS,INFY,HDFCBANK,ICICIBANK,SBIN,WIPRO,ITC", alias="SIM_SYMBOLS")
+    sim_symbols: str = Field("RELIANCE,TCS,INFY,HDFCBANK,ICICIBANK,SBIN,WIPRO,ITC,LT,BHARTIARTL,HINDUNILVR,AXISBANK,"
+                             "KOTAKBANK,MARUTI,SUNPHARMA,ASIANPAINT,NTPC", alias="SIM_SYMBOLS")
     sim_autostart: bool = Field(True, alias="SIM_AUTOSTART")
 
     # Detection thresholds (deterministic)
@@ -39,6 +40,9 @@ class Settings(BaseSettings):
     correlation_window_seconds: int = Field(600, alias="CORRELATION_WINDOW_SECONDS")
     investigation_settle_seconds: float = Field(4.0, alias="INVESTIGATION_SETTLE_SECONDS")
     approval_ttl_minutes: int = Field(60, alias="APPROVAL_TTL_MINUTES")
+    compliance_gate_enabled: bool = Field(True, alias="COMPLIANCE_GATE_ENABLED")  # orders wait for compliance clearance
+    rebalance_review_seconds: int = Field(600, alias="REBALANCE_REVIEW_SECONDS")   # scheduled portfolio review
+    rebalance_phase_timeout_ticks: int = Field(90, alias="REBALANCE_PHASE_TIMEOUT_TICKS")
 
     # Consumers
     consumer_max_attempts: int = Field(3, alias="CONSUMER_MAX_ATTEMPTS")

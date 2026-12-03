@@ -131,7 +131,8 @@ class ScenarioBody(BaseModel):
 
 SCENARIOS = {"crash": "crash", "normal": "normal", "volume-spike": "volume_spike", "high-volatility": "high_volatility",
              "downtrend": "downtrend", "recovery": "recovery", "gateway-failure": "gateway_failure",
-             "gateway-recovery": "gateway_recovery", "start": "start", "stop": "stop"}
+             "gateway-recovery": "gateway_recovery", "start": "start", "stop": "stop", "poor-fills": "poor_fills",
+             "fills-normal": "fills_normal"}
 
 
 @router.post("/market/simulate/{scenario}", status_code=202)

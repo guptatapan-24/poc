@@ -16,7 +16,9 @@ from app.models import Action, Approval, Incident, User
 from app.producers.producer import Publisher
 from app.services.audit import audit
 
-APPROVER_ROLES = {"risk_manager"}
+#: Who may decide which kind of approval (separation of duties): trading actions and rebalances need a risk
+#: manager / PM; releasing a compliance hold needs the compliance officer.
+ROLE_LABELS = {"risk_manager": "a risk manager", "compliance_officer": "the compliance officer"}
 
 
 class ApprovalError(Exception):
@@ -32,10 +34,13 @@ async def decide(sessions: async_sessionmaker[AsyncSession], publisher: Publishe
         user = (await s.execute(select(User).where(User.username == reviewer))).scalar_one_or_none()
         if user is None:
             raise ApprovalError("unknown_user", f"Unknown reviewer {reviewer!r}.", 401)
-        if user.role not in APPROVER_ROLES:
+        target = await s.get(Approval, approval_id)
+        required = target.required_role if target is not None else "risk_manager"
+        if user.role != required:
             audit(s, actor=reviewer, actor_type="human", action="APPROVAL_DECISION_FORBIDDEN", entity_type="approval",
-                  entity_id=approval_id, role=user.role)
-            failure = ApprovalError("forbidden", f"{reviewer} ({user.role}) may not decide approvals.", 403)
+                  entity_id=approval_id, role=user.role, required_role=required)
+            failure = ApprovalError("forbidden", f"{reviewer} ({user.role}) may not decide this approval: it needs "
+                                                 f"{ROLE_LABELS.get(required, required)}.", 403)
     if failure:
         raise failure
     async with sessions() as s, s.begin():
@@ -53,7 +58,7 @@ async def decide(sessions: async_sessionmaker[AsyncSession], publisher: Publishe
         else:
             approval.status = "APPROVED" if approve else "REJECTED"
             approval.reviewer, approval.decision_note, approval.decided_at = reviewer, note, now
-            incident = await s.get(Incident, approval.incident_id, with_for_update=True)
+            incident = await s.get(Incident, approval.incident_id, with_for_update=True) if approval.incident_id else None
             if incident is not None and not approve:
                 incident.status = "OPEN"
                 incident.updated_at = now
@@ -65,9 +70,10 @@ async def decide(sessions: async_sessionmaker[AsyncSession], publisher: Publishe
     if failure:
         raise failure
     event = make_event("ApprovalDecided", ApprovalDecidedPayload(
-        approval_id=snapshot.id, incident_id=snapshot.incident_id, decision=snapshot.status,  # type: ignore[arg-type]
+        approval_id=snapshot.id, kind=snapshot.kind, incident_id=snapshot.incident_id,
+        decision=snapshot.status,  # type: ignore[arg-type]
         reviewer=reviewer, note=note), source="approval-service", correlation_id=snapshot.correlation_id)
-    await publisher.publish(event, key=snapshot.incident_id)
+    await publisher.publish(event, key=snapshot.incident_id or snapshot.subject_id or snapshot.id)
     return snapshot
 
 

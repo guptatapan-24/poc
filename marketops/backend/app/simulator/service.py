@@ -35,7 +35,9 @@ class SimulationEngine:
     def __init__(self, settings: Settings, sessions: async_sessionmaker[AsyncSession], publisher: Publisher) -> None:
         self.settings, self.sessions, self.publisher = settings, sessions, publisher
         self.model: MarketModel | None = None
-        self.trading = TradingEngine(sessions, publisher, seed=settings.sim_seed)
+        self.trading = TradingEngine(sessions, publisher, seed=settings.sim_seed,
+                                     compliance_gate=settings.compliance_gate_enabled,
+                                     phase_timeout_ticks=settings.rebalance_phase_timeout_ticks)
         self.running = settings.sim_autostart
         self.ticks = 0
         self._task: asyncio.Task[None] | None = None
@@ -99,9 +101,14 @@ class SimulationEngine:
             self.trading.set_gateway("degraded", corr)
         elif req.scenario == "gateway_recovery":
             self.trading.set_gateway("normal")
+        elif req.scenario == "poor_fills":
+            self.trading.poor_fills = True
+        elif req.scenario == "fills_normal":
+            self.trading.poor_fills = False
         else:
             if req.scenario == "normal":
                 self.trading.set_gateway("normal")
+                self.trading.poor_fills = False
             # the dashboard's correlation id rides on every shaped tick: the chain is traceable from the button press
             self.model.apply(req.scenario, req.symbol, req.magnitude, req.duration_ticks, correlation_id=corr)
         async with self.sessions() as s, s.begin():

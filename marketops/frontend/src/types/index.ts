@@ -30,7 +30,7 @@ export interface Price {
 export interface PositionRow { symbol: string; quantity: number; avg_price: number; price: number; market_value: number; unrealized_pnl: number; realized_pnl: number }
 
 export interface StrategyRisk {
-  id: string; name: string; kind: string; description: string; status: string; capital: number; max_exposure: number;
+  id: string; name: string; kind: string; description: string; status: string; mode: string; capital: number; max_exposure: number;
   max_drawdown_pct: number; max_concentration_pct: number; gross_exposure: number; utilization_pct: number;
   unrealized_pnl: number; realized_pnl: number; equity: number; peak_equity: number; drawdown_pct: number;
   concentration_pct: number; top_symbol: string | null; daily_pnl: number; positions: PositionRow[];
@@ -63,7 +63,7 @@ export interface ExecutionAlert {
 
 export interface Agent {
   id: string; name: string; description: string; kind: "adk_agent" | "service"; status: string; health: string; model: string;
-  llm_mode: string; permissions: string[]; denied: string[]; approvals: string[]; limits: Record<string, number>;
+  llm_mode: string; authority: string; permissions: string[]; denied: string[]; approvals: string[]; limits: Record<string, number>;
   tools: { name: string; requires: string[] | null; needs_approval: boolean }[]; config_path: string;
   last_heartbeat: string | null; last_execution_at: string | null; executions: number; succeeded: number; failed: number;
   avg_duration_ms: number; denied_tool_calls: number; tokens: number; tool_calls: number; events_processed: number;
@@ -95,7 +95,9 @@ export interface Incident {
 }
 
 export interface Approval {
-  id: string; incident_id: string; action_type: string; action_params: Record<string, unknown>; target_id: string;
+  id: string; kind: "INCIDENT_ACTION" | "REBALANCE" | "COMPLIANCE_SIGNOFF" | "STRATEGY_ACTIVATION"; incident_id: string | null;
+  subject_type: string | null; subject_id: string | null; required_role: string; details: Record<string, any>;
+  action_type: string; action_params: Record<string, unknown>; target_id: string;
   requesting_agent: string; reason: string; risk_assessment: string; status: string; reviewer: string | null;
   decision_note: string | null; adk_run_id: string | null; adk_approval_id: string | null; correlation_id: string;
   created_at: string; requested_at: string | null; decided_at: string | null; expires_at: string | null;
@@ -103,7 +105,7 @@ export interface Approval {
 }
 
 export interface Action {
-  id: string; approval_id: string; incident_id: string; action_type: string; params: Record<string, unknown>; status: string;
+  id: string; approval_id: string; incident_id: string | null; kind?: string; action_type: string; params: Record<string, unknown>; status: string;
   executed_by: string | null; result: Record<string, unknown> | null; created_at: string; executed_at: string | null; approved_by?: string;
 }
 
@@ -115,3 +117,55 @@ export interface IncidentDetail extends Incident {
 }
 
 export interface User { id: number; username: string; display_name: string; role: string }
+
+export interface RuleResult { rule: string; passed: boolean; severity: "HARD" | "SOFT" | "FLAG"; detail: string; basis: string }
+
+export interface ComplianceReview {
+  id: string; checkpoint: "PRE_ACTIVATION" | "PRE_RELEASE" | "POST_EXECUTION"; subject_type: string; subject_id: string;
+  strategy_id: string | null; symbol: string | null; status: string; rule_results: RuleResult[];
+  suggested_outcome: string | null; decision_note: { facts?: string; rule_applied?: string; suggested_outcome?: string; rationale?: string } | null;
+  analysis_source: string | null; approval_id: string | null; officer: string | null; officer_reason: string | null;
+  correlation_id: string; created_at: string; decided_at: string | null;
+}
+
+export interface ComplianceOverview {
+  settings: { pretrade_risk_enabled: boolean; live_trading_allowed: boolean; registered_algos: string[]; max_orders_per_minute: number;
+    allow_market_orders: boolean; surveillance_slippage_bps: number;
+    profile_bands: Record<string, { families: string[]; max_exposure_pct_capital: number; max_drawdown_pct: number; max_concentration_pct: number }> };
+  restricted: { symbol: string; reason: string; added_by: string; created_at: string }[];
+  counts: { checkpoint: string; status: string; count: number }[];
+  client_profile: { risk_profile: string; goal: string };
+}
+
+export interface ViabilityRow {
+  symbol: string; name: string; sector: string; price: number; score: number; band: "STRONG" | "NEUTRAL" | "WEAK";
+  components: Record<string, number>; notes: string[]; restricted: boolean;
+}
+
+export interface PlanTrade {
+  symbol: string; side: "BUY" | "SELL"; quantity: number; price: number; notional: number; drift: number;
+  current_value: number; target_value: number; target_weight: number; reason: string; detail?: string;
+}
+
+export interface RebalancePlan {
+  id: string; strategy_id: string; status: string; trigger: string; viability: ViabilityRow[];
+  picks: { symbol: string; name: string; sector: string; score: number; band: string; strongest_component: string; notes: string[] }[];
+  targets: { symbol: string; weight: number; score: number; reason: string }[];
+  trades: PlanTrade[]; suppressed: PlanTrade[];
+  metrics: Record<string, any>; explanation: { summary: string; holdings_commentary: string[]; picks_rationale: string[]; risks: string[] } | null;
+  analysis_source: string | null; approval_id: string | null; correlation_id: string; created_at: string;
+}
+
+export interface RebalanceRun {
+  id: string; plan_id: string; status: string; sell_fill_ratio: number | null; buy_fill_ratio: number | null;
+  blocked_reason: string | null; report: { summary: string; next_step: string; analysis_source?: string } | null;
+  started_at: string; completed_at: string | null;
+  orders: { id: string; symbol: string; side: string; quantity: number; filled: number; status: string; compliance: string; reject_reason: string | null }[];
+}
+
+export interface RebalancingOverview {
+  strategy: StrategyRisk | null; cash: number; holdings_viability: ViabilityRow[]; universe_viability: ViabilityRow[];
+  latest_plan: RebalancePlan | null; latest_approval: Approval | null;
+  plans: { id: string; status: string; trigger: string; trades: number; created_at: string; analysis_source: string | null }[];
+  runs: RebalanceRun[];
+}

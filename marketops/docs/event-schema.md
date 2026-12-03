@@ -35,6 +35,8 @@ aggregate stay in order within a partition. Headers carry `event_type` and `corr
 | `incident-events` | Incident lifecycle | IncidentCreated, IncidentUpdated, IncidentReportGenerated, IncidentMitigated, IncidentResolved | coordinator, API | (dashboard via recorder) |
 | `approval-events` | Approval requests and human decisions | ApprovalRequested, ApprovalDecided | coordinator, API | coordinator |
 | `action-events` | Approved and executed actions | ActionApproved, ActionExecuted, ActionFailed | coordinator, Action Service | Action Service, coordinator |
+| `compliance-events` | Activation requests and compliance outcomes | StrategyActivationRequested, ComplianceHold, ComplianceCleared, ComplianceRejected, ComplianceAlert | API, compliance agent | compliance agent, Action Service |
+| `portfolio-events` | Reviews, cash flows, viability, plans, runs | RebalanceReviewRequested, CashFlowRecorded, HoldingsViabilityAssessed, RebalancePlanProposed, RebalanceRunUpdated | API, rebalancer, simulator | rebalancer |
 | `simulation-control` | Scenario requests | ScenarioRequested | API | simulator |
 | `agent-commands` | Manual run, governance probe, consumer restart | AgentCommand | API | every agent worker |
 | `dead-letter` | Events a consumer gave up on | DeadLetter | every consumer | (recorder; durable copy in `dead_letters`) |
@@ -91,7 +93,18 @@ alert_count, change`
 (PAUSE_STRATEGY | CANCEL_ORDER | MODIFY_EXPOSURE_LIMIT | EMERGENCY_STOP), params, status, result, error`
 
 **ScenarioRequested**: `scenario (start | stop | normal | crash | volume_spike | high_volatility | downtrend |
-recovery | gateway_failure | gateway_recovery), symbol, magnitude, duration_ticks, requested_by`
+recovery | gateway_failure | gateway_recovery | poor_fills | fills_normal), symbol, magnitude, duration_ticks, requested_by`
+
+**StrategyActivationRequested**: `strategy_id, approval_id, action_id, requested_by, mode (PAPER | LIVE), params`
+
+**ComplianceHold / Cleared / Rejected / Alert**: `review_id, checkpoint (PRE_ACTIVATION | PRE_RELEASE |
+POST_EXECUTION), subject_type, subject_id, strategy_id, symbol, status, failed_rules[], summary, approval_id,
+action_id` (Cleared with an `action_id` tells the Action Service to execute a cleared activation)
+
+**Portfolio events**: `strategy_id, plan_id, run_id, status, amount, by, summary, data`
+
+**ApprovalRequested / ApprovalDecided** also carry `kind` (INCIDENT_ACTION | REBALANCE | COMPLIANCE_SIGNOFF) and,
+for requests, `required_role`; `incident_id` is null for non-incident approvals.
 
 **AgentCommand**: `command (run | governance_probe | restart_consumer), agent_id, input, requested_by`
 

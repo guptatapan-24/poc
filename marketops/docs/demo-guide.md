@@ -14,6 +14,8 @@ the likely questions. Timings are approximate; sections 6-8 can be shortened.
 | 6 | Governance: an agent that tries to trade | 2 min |
 | 7 | Reliability: failures, duplicates, dead letters | 4 min |
 | 8 | Execution monitoring: gateway failure (optional) | 2 min |
+| 8a | Compliance Agent: holds, sign-off, activation, record pack | 5 min |
+| 8b | Portfolio Rebalancer: viability, picks, approval, phased run | 5 min |
 | 9 | Engineering quality | 2 min |
 | 10 | Limitations and next steps | 2 min |
 | 11 | Questions you are likely to get | - |
@@ -283,11 +285,50 @@ Say: "Same pattern, different domain: deterministic detection, an agent explanat
 
 ---
 
+## 8a. Compliance Agent (5 min)
+
+**Say:** "This is the Compliance Agent from our Agentic Framework document, section 6.5: three checkpoints, one human
+sign-off. It holds what fails and drafts the decision note; the compliance officer decides."
+
+1. **Compliance Center**: the three checkpoint tiles (before activation, before each order release, after execution)
+   with counts. "Every order on the desk passes through the pre-release checkpoint; the venue never sees an order
+   compliance hasn't cleared."
+2. **Restricted list**: switch "Acting as" to **Compliance Officer**, add **SBIN** with a reason. Within about a
+   minute the banking strategy submits an SBIN order and it is **HELD**.
+3. A sign-off card appears: the failed rule with its basis, the drafted rationale and the agent's **suggested
+   outcome**. Switch to **Operations Lead** and press Sign off: refused ("it needs the compliance officer").
+   "Separation of duties: the PM can't clear their own compliance hold."
+4. As **Compliance Officer**, reject it with a reason. The order is rejected (`COMPLIANCE:RESTRICTED_LIST`).
+5. **Activation**: Risk Monitor → Large-Cap Mean Reversion → "Change limits / mode" → exposure limit 15 (₹ L) →
+   Request. Compliance holds it: 100% of capital exceeds the Moderate profile's 90% band. The officer can override
+   with a reason; then the Action Service applies it.
+6. Request **LIVE** on another strategy: rejected immediately (live gate off, algo not registered). "Hard rules have
+   no override."
+7. **Poor fills** (Market Monitor) for a minute: surveillance findings appear as FLAGGED. Click **Normal fills**.
+8. Download a **record pack** (the download icon on any review): evidence, approvals, the audit trail and the AI-use
+   log in one file.
+
+## 8b. Portfolio Rebalancer (5 min)
+
+**Say:** "The Rebalancing Agent from the framework, extended with holdings viability and stock picks. It never invents
+trades: code scores and builds the preview; the agent explains it; the PM approves; the OMS runs it."
+
+1. **Portfolio Rebalancer**: about a minute after start the first scheduled review has run. Holdings viability shows
+   each name's score, band and the five components; **WIPRO** and **ASIANPAINT** are **WEAK** (shrinking earnings,
+   rich valuation). "Neutral bands, not buy/sell labels: that's the framework's research-label guidance."
+2. **Candidates not held**: the suggested picks are highlighted (STRONG, not restricted, at most two per sector).
+3. **Latest plan**: the explanation, the trades (sells first), and **suppressed trades with the rule that suppressed
+   them** (drift below band, turnover cap, cash buffer). The weights chart shows before and after.
+4. Approve the rebalance card as **Operations Lead**. Watch **Rebalance runs**: sells go out, then buys only once the
+   sells reach a 0.95 fill ratio, every order cleared by compliance, then COMPLETE with the agent's report.
+5. Optional: restrict a pick before approving, and the run ends BLOCKED with the agent explaining which stage failed
+   and the next step. Or record a **Deposit**, which triggers a fresh review that deploys the cash.
+
 ## 9. Engineering quality (2 min)
 
 **Say / show:**
 
-- **51 automated tests** (`uv run pytest`, about 20 seconds): calculations, correlation, event contracts, idempotency,
+- **71 automated tests** (`uv run pytest`, about 20 seconds): calculations, correlation, event contracts, idempotency,
   retries, dead letters, approval rules, the ADK refusing every agent a trading tool, the complete crash scenario
   through all four agents, API rules, and a real Kafka round trip with a consumer restart. Tests use the offline
   policy model, so no paid LLM calls.

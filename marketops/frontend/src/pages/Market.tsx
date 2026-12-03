@@ -29,6 +29,8 @@ const SCENARIOS = [
   { id: "normal", label: "Normal market", Icon: RotateCcw, needsSymbol: false, help: "clear every scenario" },
   { id: "gateway-failure", label: "Gateway failure", Icon: Unplug, needsSymbol: false, variant: "danger" as const, help: "the venue stops filling and rejects 35% of orders" },
   { id: "gateway-recovery", label: "Gateway recovery", Icon: PlugZap, needsSymbol: false, help: "the venue works again" },
+  { id: "poor-fills", label: "Poor fills", Icon: Zap, needsSymbol: false, help: "fills 0.6-1.2% worse than the market: compliance surveillance flags them" },
+  { id: "fills-normal", label: "Normal fills", Icon: RotateCcw, needsSymbol: false, help: "fill quality back to normal" },
 ];
 
 export default function Market() {

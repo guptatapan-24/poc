@@ -57,7 +57,9 @@ flowchart TB
 | risk-agent | market-anomalies (+ a 3 s timer) | risk-alerts | marketops-risk_agent |
 | execution-agent | order-events (+ a 5 s scan) | execution-alerts | marketops-execution_agent |
 | incident-coordinator | market-anomalies, risk-alerts, execution-alerts, approval-events, action-events | incident-events, approval-events, action-events | marketops-incident_coordinator |
-| action-service | action-events | action-events | marketops-action-service |
+| compliance-agent | order-events, compliance-events, approval-events | compliance-events | marketops-compliance_agent |
+| rebalancer-agent | portfolio-events, market-anomalies, approval-events (+ scheduled review) | portfolio-events, approval-events, action-events | marketops-rebalancer_agent |
+| action-service | action-events, compliance-events | action-events | marketops-action-service |
 | api | every topic (recorder, observer only) | simulation-control, agent-commands, approval-events | marketops-event-recorder |
 
 Each agent worker also has a second group on `agent-commands` (manual run, governance probe, consumer restart).

@@ -22,7 +22,8 @@ from app.services.actions import execute_action
 from app.services.audit import audit
 
 router = APIRouter(prefix="/api")
-WORKER_IDS = {"market_agent", "risk_agent", "execution_agent", "incident_coordinator"}
+WORKER_IDS = {"market_agent", "risk_agent", "execution_agent", "incident_coordinator", "compliance_agent",
+              "rebalancer_agent"}
 
 
 def approval_http(e: ApprovalError) -> HTTPException:
@@ -168,7 +169,7 @@ async def resolve_incident(incident_id: str, request: Request, body: NoteBody | 
 # ---- approvals and actions ---------------------------------------------------------------------------------------
 @router.get("/approvals")
 async def approvals(status: str | None = None, limit: int = 100, s: AsyncSession = Depends(db)) -> list[dict[str, Any]]:
-    q = select(Approval, Incident.title, Incident.severity, Incident.status).join(
+    q = select(Approval, Incident.title, Incident.severity, Incident.status).outerjoin(
         Incident, Incident.id == Approval.incident_id).where(Approval.status != "DRAFT").order_by(
         Approval.created_at.desc()).limit(min(limit, 500))
     if status:
@@ -205,9 +206,9 @@ async def reject(approval_id: str, request: Request, body: DecisionBody | None =
 
 @router.get("/actions")
 async def actions(limit: int = 100, s: AsyncSession = Depends(db)) -> list[dict[str, Any]]:
-    q = select(Action, Approval.reviewer).join(Approval, Approval.id == Action.approval_id).order_by(
+    q = select(Action, Approval.reviewer, Approval.kind).join(Approval, Approval.id == Action.approval_id).order_by(
         Action.created_at.desc()).limit(min(limit, 500))
-    return [{**row(a), "approved_by": rev} for a, rev in (await s.execute(q)).all()]
+    return [{**row(a), "approved_by": rev, "kind": kind} for a, rev, kind in (await s.execute(q)).all()]
 
 
 @router.post("/actions/{action_id}/execute")

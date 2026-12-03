@@ -18,17 +18,16 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from adk.runner import Conflict
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adk.offline_model import facts_block
 from app.agents.common import AgentWorker
 from app.agents.incident_agent import offline
-from app.agents.incident_agent.tools import IncidentReport, build_tools, expiry, incident_event, store_report
+from app.agents.incident_agent.tools import IncidentReport, build_tools, incident_event, store_report
 from app.core.ids import new_id
 from app.events import topics
-from app.events.schemas import SEVERITY_RANK, ApprovalRequestedPayload, EventEnvelope, Severity, make_event
+from app.events.schemas import SEVERITY_RANK, EventEnvelope, Severity
 from app.models import Approval, Incident, IncidentAlert, Order, Strategy
 from app.services.audit import audit
 from app.services.correlation import MATCHABLE_STATUSES, IncidentView, Signal, assess, find_match
@@ -69,6 +68,7 @@ class IncidentCoordinatorWorker(AgentWorker):
     package = "incident_agent"
     name = "Incident Coordinator"
     description = "Correlates alerts into incidents, investigates them and requests human approval for actions."
+    authority = "L1 advise · proposals need a person"
     topics = [topics.MARKET_ANOMALIES, topics.RISK_ALERTS, topics.EXECUTION_ALERTS, topics.APPROVAL_EVENTS,
               topics.ACTION_EVENTS]
 
@@ -153,7 +153,6 @@ class IncidentCoordinatorWorker(AgentWorker):
         while True:
             await asyncio.sleep(1.0)
             try:
-                await self.expire_approvals()
                 for incident_id in await self.due_investigations():
                     await self.investigate(incident_id)
             except Exception:  # noqa: BLE001
@@ -185,19 +184,19 @@ class IncidentCoordinatorWorker(AgentWorker):
             try:
                 outcome = await self.runtime.run(f"{INSTRUCTION}\n{facts_block(facts)}", purpose="investigate_incident",
                                                  correlation_id=corr)
-                requested = await self.register_approvals(outcome.run, incident_id)
+                requested = bool(await self.register_approvals(outcome.run, incident_id=incident_id))
                 follow_facts = facts_block({**facts, "followup": True})
                 if facts["recommendation"] and not requested and not await self._already_requested(incident_id, facts):
                     # the model did not ask: remind it once, explicitly
                     follow = await self.runtime.run(f"{FOLLOWUP}\n{follow_facts}", purpose="request_approval_followup",
                                                     correlation_id=corr)
-                    requested = await self.register_approvals(follow.run, incident_id)
+                    requested = bool(await self.register_approvals(follow.run, incident_id=incident_id))
                 if facts["recommendation"] and not requested and not await self._already_requested(incident_id, facts) \
                         and self.runtime.fallback is not None:
                     # still not: the offline policy asks, through the same ADK interrupt (labelled as a fallback)
                     follow = await self.runtime.run(f"{FOLLOWUP}\n{follow_facts}", purpose="request_approval_followup",
                                                     correlation_id=corr, use_fallback=True)
-                    requested = await self.register_approvals(follow.run, incident_id)
+                    requested = bool(await self.register_approvals(follow.run, incident_id=incident_id))
             except Exception:  # noqa: BLE001 - the incident still gets a deterministic report
                 log.exception("investigation run failed")
                 requested = False
@@ -233,59 +232,7 @@ class IncidentCoordinatorWorker(AgentWorker):
                                  "awaiting human approval" if requested else "investigation complete")
         await self.publisher.publish(out, key=incident_id)
 
-    async def register_approvals(self, run: Any, incident_id: str) -> bool:
-        """The ADK interrupted the run on request_action_approval: make each interrupt a PENDING approval."""
-        if run.status != "waiting_approval":
-            return False
-        requested = False
-        for item in run.approvals:
-            proposal_id = (item.args or {}).get("proposal_id") if item.tool == "request_action_approval" else None
-            event = None
-            async with self.sessions() as s, s.begin():
-                ap = (await s.execute(select(Approval).where(Approval.id == proposal_id).with_for_update())).scalar_one_or_none() \
-                    if proposal_id else None
-                if ap is None or ap.status != "DRAFT" or ap.incident_id != incident_id:
-                    invalid = True
-                else:
-                    invalid = False
-                    now = datetime.now(UTC)
-                    ap.status, ap.adk_run_id, ap.adk_approval_id = "PENDING", run.id, item.id
-                    ap.requested_at, ap.expires_at = now, expiry(self.settings.approval_ttl_minutes)
-                    audit(s, actor=self.agent_id, actor_type="agent", action="APPROVAL_REQUESTED", entity_type="approval",
-                          entity_id=ap.id, correlation_id=ap.correlation_id, incident_id=incident_id,
-                          action_type=ap.action_type, target_id=ap.target_id, adk_run_id=run.id,
-                          adk_approval_id=item.id)
-                    event = make_event("ApprovalRequested", ApprovalRequestedPayload(
-                        approval_id=ap.id, incident_id=incident_id, action_type=ap.action_type,  # type: ignore[arg-type]
-                        target_id=ap.target_id, requesting_agent=self.agent_id, reason=ap.reason),
-                        source=self.agent_id, correlation_id=ap.correlation_id)
-            if invalid:  # never show a person something that was not validated: answer the interrupt ourselves
-                await self.runtime.resume_approval(run.id, item.id, "reject", by="system",
-                                                   note="invalid or unknown proposal", correlation_id=None)
-                continue
-            await self.publisher.publish(event, key=incident_id)
-            requested = True
-        return requested
-
     # ---- decisions and results -----------------------------------------------------------------------------------
-    async def on_decision(self, event: EventEnvelope) -> None:
-        p = event.payload
-        async with self.sessions() as s:
-            ap = await s.get(Approval, p["approval_id"])
-        if ap is None or not ap.adk_run_id or not ap.adk_approval_id:
-            return
-        run = self.runtime.get_run(ap.adk_run_id)
-        if run is None or run.status != "waiting_approval":
-            log.info("approval %s: ADK run already answered (%s); duplicate decision ignored", ap.id,
-                     run.status if run else "unknown run")
-            return
-        decision = "approve" if ap.status == "APPROVED" else "reject"
-        try:
-            await self.runtime.resume_approval(ap.adk_run_id, ap.adk_approval_id, decision, by=ap.reviewer or "unknown",
-                                               note=ap.decision_note, correlation_id=ap.correlation_id)
-        except Conflict as e:  # already answered (duplicate decision event): nothing to do
-            log.info("approval %s already applied to the ADK run: %s", ap.id, e)
-
     async def on_action_result(self, event: EventEnvelope) -> None:
         p = event.payload
         async with self.sessions() as s, s.begin():
@@ -306,28 +253,7 @@ class IncidentCoordinatorWorker(AgentWorker):
             out = incident_event("IncidentMitigated" if ok else "IncidentUpdated", inc, count, note)
         await self.publisher.publish(out, key=inc.id)
 
-    async def expire_approvals(self) -> None:
-        now = datetime.now(UTC)
-        async with self.sessions() as s, s.begin():
-            # PENDING past its deadline, or already marked EXPIRED by a late decision whose ADK run is unanswered
-            rows = (await s.execute(select(Approval).where(
-                ((Approval.status == "PENDING") & (Approval.expires_at < now))
-                | ((Approval.status == "EXPIRED") & Approval.decided_at.is_(None)))
-                .with_for_update(skip_locked=True))).scalars().all()
-            expired = []
-            for ap in rows:
-                if ap.status == "PENDING":
-                    audit(s, actor="system", actor_type="system", action="APPROVAL_EXPIRED", entity_type="approval",
-                          entity_id=ap.id, correlation_id=ap.correlation_id)
-                ap.status, ap.reviewer, ap.decided_at = "EXPIRED", "system", now
-                inc = await s.get(Incident, ap.incident_id)
-                if inc is not None and inc.status == "AWAITING_APPROVAL":
-                    inc.status = "OPEN"
-                expired.append((ap.adk_run_id, ap.adk_approval_id, ap.correlation_id))
-        for run_id, approval_id, corr in expired:
-            if run_id and approval_id:
-                try:
-                    await self.runtime.resume_approval(run_id, approval_id, "reject", by="system",
-                                                       note="approval request expired", correlation_id=corr)
-                except Conflict:
-                    pass
+    async def on_expired(self, s: AsyncSession, approval: Approval) -> None:
+        inc = await s.get(Incident, approval.incident_id) if approval.incident_id else None
+        if inc is not None and inc.status == "AWAITING_APPROVAL":
+            inc.status = "OPEN"

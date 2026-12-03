@@ -36,11 +36,11 @@ async def pending_approval(db):
 async def test_read_endpoints(client):
     assert (await client.get("/api/health")).json()["status"] == "ok"
     o = (await client.get("/api/dashboard/overview")).json()
-    assert o["simulated"] is True and o["total_strategies"] == 3 and o["llm_mode"] == "offline"
+    assert o["simulated"] is True and o["total_strategies"] == 4 and o["llm_mode"] == "offline"
     p = (await client.get("/api/portfolio")).json()
     mr = next(s for s in p["strategies"] if s["id"] == "STRAT-MR-01")
     assert mr["max_exposure"] == 1_000_000 and mr["gross_exposure"] > 0
-    assert len((await client.get("/api/market/prices")).json()) == 8
+    assert len((await client.get("/api/market/prices")).json()) == 17
     for path in ["/api/dashboard/metrics", "/api/portfolio/risk", "/api/orders", "/api/agents", "/api/incidents",
                  "/api/approvals", "/api/actions", "/api/events", "/api/events/dead-letters", "/api/audit",
                  "/api/system/consumers", "/api/market/anomalies", "/api/execution/alerts", "/api/users"]:

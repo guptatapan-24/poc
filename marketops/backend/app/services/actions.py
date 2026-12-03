@@ -18,7 +18,7 @@ from app.approvals.service import ApprovalError, _copy, validate_for_execution
 from app.core.ids import new_id
 from app.core.logging import log_fields
 from app.events.schemas import ActionPayload, ActionType, make_event
-from app.models import Action, Approval, Order, Strategy
+from app.models import Action, Approval, ComplianceReview, Order, RebalancePlan, RebalanceRun, Strategy
 from app.producers.producer import Publisher
 from app.services.audit import audit
 
@@ -83,6 +83,33 @@ async def _perform(s: AsyncSession, action: Action) -> dict[str, Any]:
             before = float(strat.max_exposure)
             strat.max_exposure, strat.updated_at = new_limit, now
             return {"strategy_id": strat.id, "limit_before": before, "limit_after": float(new_limit)}
+        case ActionType.ACTIVATE_STRATEGY:
+            strat = await s.get(Strategy, p.get("strategy_id"), with_for_update=True)
+            if strat is None:
+                raise ActionError(f"unknown strategy {p.get('strategy_id')}")
+            before = {"status": strat.status, "mode": strat.mode, "max_exposure": float(strat.max_exposure),
+                      "max_drawdown_pct": strat.max_drawdown_pct, "max_concentration_pct": strat.max_concentration_pct}
+            if p.get("max_exposure") is not None:
+                strat.max_exposure = Decimal(str(p["max_exposure"]))
+            if p.get("max_drawdown_pct") is not None:
+                strat.max_drawdown_pct = float(p["max_drawdown_pct"])
+            if p.get("max_concentration_pct") is not None:
+                strat.max_concentration_pct = float(p["max_concentration_pct"])
+            strat.mode = p.get("mode") or strat.mode
+            strat.status, strat.updated_at = "ACTIVE", now
+            return {"strategy_id": strat.id, "before": before, "status_after": "ACTIVE", "mode": strat.mode}
+        case ActionType.REBALANCE_PORTFOLIO:
+            plan = await s.get(RebalancePlan, p.get("plan_id"), with_for_update=True)
+            if plan is None or plan.status != "APPROVED":
+                raise ActionError(f"plan {p.get('plan_id')} is not an approved plan")
+            existing = (await s.execute(select(RebalanceRun).where(RebalanceRun.plan_id == plan.id))).scalar_one_or_none()
+            if existing is None:
+                existing = RebalanceRun(id=new_id("RBR"), plan_id=plan.id, strategy_id=plan.strategy_id,
+                                        action_id=action.id, status="REQUESTED", correlation_id=plan.correlation_id)
+                s.add(existing)
+            plan.status = "EXECUTING"
+            return {"plan_id": plan.id, "run_id": existing.id, "status": "REQUESTED",
+                    "trades": len(plan.trades), "phases": "SELLS then BUYS (fill ratio >= 0.95)"}
         case ActionType.EMERGENCY_STOP:
             halted = (await s.execute(update(Strategy).where(Strategy.status != "HALTED").values(
                 status="HALTED", updated_at=now).returning(Strategy.id))).scalars().all()
@@ -120,6 +147,11 @@ async def execute_action(sessions: async_sessionmaker[AsyncSession], publisher: 
             return _copy(action)
         approval = await s.get(Approval, action.approval_id)
         validate_for_execution(approval, action)
+        if action.action_type == ActionType.ACTIVATE_STRATEGY:  # a person asked; compliance must have cleared it
+            review = (await s.execute(select(ComplianceReview).where(
+                ComplianceReview.checkpoint == "PRE_ACTIVATION", ComplianceReview.subject_id == action.id))).scalar_one_or_none()
+            if review is None or review.status not in ("PASSED", "OVERRIDDEN"):
+                raise ApprovalError("compliance_not_cleared", "Compliance has not cleared this activation.", 403)
         try:
             async with s.begin_nested():
                 result = await _perform(s, action)

@@ -40,6 +40,10 @@ docker build --secret id=extra_ca,src=/path/to/proxy-ca.pem -t marketops-dashboa
 
 Then `docker compose -f infrastructure/docker-compose.yml up -d --no-build`.
 
+**Upgrading an existing installation** (to the version with the Compliance Agent and Portfolio Rebalancer): rebuild
+and start as above; the `migrate` service applies migration `0002`, and start-up seeds the new instruments, the model
+portfolio and the compliance policy. To start completely fresh instead, `down -v` first.
+
 ## B. Development: services on the host
 
 Needs Docker, Python 3.13 and [uv](https://docs.astral.sh/uv/), Node 20+ for the dashboard.

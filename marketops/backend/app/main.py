@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from app.api.recorder import EventRecorder
-from app.api.routes import operations, trading
+from app.api.routes import governance, operations, trading
 from app.api.ws import Hub
 from app.core.config import get_settings
 from app.core.logging import setup_logging
@@ -72,6 +72,7 @@ def create_app(*, skip_infra: bool = False) -> FastAPI:
                        allow_methods=["*"], allow_headers=["*"])
     app.include_router(trading.router)
     app.include_router(operations.router)
+    app.include_router(governance.router)
 
     @app.get("/api/health")
     async def health() -> dict[str, object]:

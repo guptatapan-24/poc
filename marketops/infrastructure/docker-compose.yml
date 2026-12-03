@@ -69,6 +69,12 @@ services:
   incident-coordinator:
     <<: *backend
     command: ["python", "-m", "app.workers", "incident-coordinator"]
+  compliance-agent:
+    <<: *backend
+    command: ["python", "-m", "app.workers", "compliance-agent"]
+  rebalancer-agent:
+    <<: *backend
+    command: ["python", "-m", "app.workers", "rebalancer-agent"]
   action-service:
     <<: *backend
     command: ["python", "-m", "app.workers", "action-service"]

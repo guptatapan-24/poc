@@ -12,12 +12,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import UTC, datetime, timedelta
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from adk import requires
+from adk.runner import Conflict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -27,8 +29,8 @@ from app.consumers.base import EventProcessor, KafkaEventConsumer
 from app.core.config import Settings
 from app.core.logging import log_fields
 from app.events import topics
-from app.events.schemas import AgentCommand, EventEnvelope
-from app.models import Action
+from app.events.schemas import AgentCommand, ApprovalRequestedPayload, EventEnvelope, make_event
+from app.models import Action, Approval
 from app.producers.producer import Publisher
 from app.services.actions import execute_action
 from app.services.audit import audit
@@ -90,6 +92,8 @@ class AgentWorker:
     agent_id: str = ""
     name: str = ""
     description: str = ""
+    #: Declared authority (Finflock framework section 6.4): L0 observe, L1 advise, L2 prepare, L3 act within policy
+    authority: str = "L1 advise"
     topics: list[str] = []
     offset_reset: str = "earliest"
 
@@ -151,16 +155,108 @@ class AgentWorker:
             await self.runtime.run(cmd.input or "Give a short status report of what you monitor.", purpose="manual",
                                    trigger_event_id=event.event_id, correlation_id=event.correlation_id)
 
+    # ---- native ADK approvals, shared by every agent that asks a person ----------------------------------------
+    async def register_approvals(self, run: Any, *, incident_id: str | None = None) -> list[str]:
+        """The ADK interrupted `run` on a gated tool whose argument is a `proposal_id`: turn each interrupt into a
+        PENDING approval (with the ADK run and interrupt ids) and publish ApprovalRequested. An interrupt that does
+        not point at this agent's own validated DRAFT proposal is answered with reject: a person never sees it."""
+        if run is None or run.status != "waiting_approval":
+            return []
+        requested: list[str] = []
+        for item in run.approvals:
+            proposal_id = (item.args or {}).get("proposal_id")
+            event = None
+            async with self.sessions() as s, s.begin():
+                ap = (await s.execute(select(Approval).where(Approval.id == proposal_id).with_for_update())
+                      ).scalar_one_or_none() if proposal_id else None
+                valid = (ap is not None and ap.status == "DRAFT" and ap.requesting_agent == self.agent_id
+                         and (incident_id is None or ap.incident_id == incident_id))
+                if valid:
+                    now = datetime.now(UTC)
+                    ap.status, ap.adk_run_id, ap.adk_approval_id = "PENDING", run.id, item.id
+                    ap.requested_at = now
+                    ap.expires_at = now + timedelta(minutes=self.settings.approval_ttl_minutes)
+                    audit(s, actor=self.agent_id, actor_type="agent", action="APPROVAL_REQUESTED", entity_type="approval",
+                          entity_id=ap.id, correlation_id=ap.correlation_id, kind=ap.kind, incident_id=ap.incident_id,
+                          action_type=ap.action_type, target_id=ap.target_id, required_role=ap.required_role,
+                          adk_run_id=run.id, adk_approval_id=item.id)
+                    event = make_event("ApprovalRequested", ApprovalRequestedPayload(
+                        approval_id=ap.id, kind=ap.kind, incident_id=ap.incident_id, subject_id=ap.subject_id,
+                        required_role=ap.required_role, action_type=ap.action_type,  # type: ignore[arg-type]
+                        target_id=ap.target_id, requesting_agent=self.agent_id, reason=ap.reason),
+                        source=self.agent_id, correlation_id=ap.correlation_id)
+            if not valid:
+                await self.runtime.resume_approval(run.id, item.id, "reject", by="system",
+                                                   note="invalid or unknown proposal", correlation_id=None)
+                continue
+            await self.publisher.publish(event, key=ap.incident_id or ap.subject_id or ap.id)
+            requested.append(ap.id)
+        return requested
+
+    async def on_decision(self, event: EventEnvelope) -> None:
+        """ApprovalDecided for one of this agent's approvals: answer the ADK interrupt and resume the run."""
+        async with self.sessions() as s:
+            ap = await s.get(Approval, event.payload["approval_id"])
+        if ap is None or ap.requesting_agent != self.agent_id or not ap.adk_run_id or not ap.adk_approval_id:
+            return
+        run = self.runtime.get_run(ap.adk_run_id)
+        if run is None or run.status != "waiting_approval":
+            log.info("approval %s: ADK run already answered (%s); duplicate decision ignored", ap.id,
+                     run.status if run else "unknown run")
+            return
+        decision = "approve" if ap.status == "APPROVED" else "reject"
+        try:
+            await self.runtime.resume_approval(ap.adk_run_id, ap.adk_approval_id, decision, by=ap.reviewer or "unknown",
+                                               note=ap.decision_note, correlation_id=ap.correlation_id)
+        except Conflict as e:  # already answered (duplicate decision event): nothing to do
+            log.info("approval %s already applied to the ADK run: %s", ap.id, e)
+            return
+        await self.after_decision(ap)
+
+    async def after_decision(self, approval: Approval) -> None:
+        """Hook: what a rejection means for this agent's subject (the tool body only runs on approve)."""
+
+    async def on_expired(self, s: AsyncSession, approval: Approval) -> None:
+        """Hook, inside the expiry transaction."""
+
+    async def expire_approvals(self) -> None:
+        """This agent's approvals past their deadline (or expired by a late decision with the run unanswered):
+        mark EXPIRED and answer the ADK interrupt with reject. Fail closed: nothing executes."""
+        now = datetime.now(UTC)
+        async with self.sessions() as s, s.begin():
+            rows = (await s.execute(select(Approval).where(
+                Approval.requesting_agent == self.agent_id,
+                ((Approval.status == "PENDING") & (Approval.expires_at < now))
+                | ((Approval.status == "EXPIRED") & Approval.decided_at.is_(None)))
+                .with_for_update(skip_locked=True))).scalars().all()
+            expired = []
+            for ap in rows:
+                if ap.status == "PENDING":
+                    audit(s, actor="system", actor_type="system", action="APPROVAL_EXPIRED", entity_type="approval",
+                          entity_id=ap.id, correlation_id=ap.correlation_id)
+                ap.status, ap.reviewer, ap.decided_at = "EXPIRED", "system", now
+                await self.on_expired(s, ap)
+                expired.append(ap)
+        for ap in expired:
+            if ap.adk_run_id and ap.adk_approval_id:
+                try:
+                    await self.runtime.resume_approval(ap.adk_run_id, ap.adk_approval_id, "reject", by="system",
+                                                       note="approval request expired", correlation_id=ap.correlation_id)
+                except Conflict:
+                    pass
+            await self.after_decision(ap)
+
     async def _heartbeat(self) -> None:
         while True:
             await asyncio.sleep(10)
             try:
                 await self.runtime.heartbeat()
+                await self.expire_approvals()
             except Exception:  # noqa: BLE001
                 log.exception("heartbeat failed")
 
     async def serve(self) -> None:
-        await self.runtime.register(name=self.name, description=self.description)
+        await self.runtime.register(name=self.name, description=self.description, authority=self.authority)
         await self.on_start()
         main = KafkaEventConsumer(self.processor, self.topics, f"marketops-{self.agent_id}", self.settings.kafka_bootstrap,
                                   offset_reset=self.offset_reset)

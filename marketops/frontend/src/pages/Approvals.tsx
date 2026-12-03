@@ -13,7 +13,7 @@ export default function Approvals() {
   const { data: actions } = useResource<Action[]>("/api/actions?limit=100", { onEvents: EVENTS });
   return (
     <>
-      <PageHeader title="Approval Center" subtitle="Sensitive actions wait here. Agents can only ask; a risk manager decides; the Action Service re-validates before executing." />
+      <PageHeader title="Approval Center" subtitle="Everything that needs a person: incident actions and rebalances (risk manager / PM), compliance sign-offs (compliance officer). Agents only ask; the Action Service re-validates before executing." />
       <ErrorNote error={error} />
       <div className="space-y-3 mb-6">
         {pending?.length ? pending.map((a) => <ApprovalCard key={a.id} approval={a} onDecided={reload} />)
@@ -26,7 +26,7 @@ export default function Approvals() {
               <thead><tr className="border-b border-line"><th className="px-4 py-2">Action</th><th className="px-2 py-2">Decision</th><th className="px-2 py-2">Reviewer</th><th className="px-4 py-2">Decided</th></tr></thead>
               <tbody>{history.map((a) => (
                 <tr key={a.id} className="border-b border-line last:border-0">
-                  <td className="px-4 py-2">{a.action_type.replace(/_/g, " ")} <Mono>{a.target_id}</Mono><div className="text-xs text-muted truncate max-w-xs">{a.incident_title}</div></td>
+                  <td className="px-4 py-2">{a.action_type.replace(/_/g, " ")} <Mono>{a.target_id}</Mono><div className="text-xs text-muted truncate max-w-xs">{a.incident_title ?? a.kind.replace(/_/g, " ").toLowerCase()}</div></td>
                   <td className="px-2 py-2"><StatusBadge status={a.status} /></td>
                   <td className="px-2 py-2 text-sm">{a.reviewer ?? "system"}{a.decision_note && <div className="text-xs text-muted">"{a.decision_note}"</div>}</td>
                   <td className="px-4 py-2 text-xs text-muted">{dateTime(a.decided_at)}</td>

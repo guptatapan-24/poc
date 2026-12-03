@@ -30,18 +30,23 @@ class ActionService:
         self.sessions, self.publisher = sessions, publisher
 
     async def handle(self, event: EventEnvelope) -> None:
-        if event.event_type != "ActionApproved":
+        if event.event_type == "ActionApproved":
+            action_id = event.payload["action_id"]
+        elif event.event_type == "ComplianceCleared" and event.payload.get("action_id"):
+            action_id = event.payload["action_id"]  # an activation a person requested, now cleared by compliance
+        else:
             return
         try:
-            await execute_action(self.sessions, self.publisher, event.payload["action_id"], executor=SERVICE_ID)
+            await execute_action(self.sessions, self.publisher, action_id, executor=SERVICE_ID)
         except ApprovalError as e:  # recorded as BLOCKED + audited; retrying would not change the answer
-            log.warning("action %s blocked: %s", event.payload["action_id"], e.message)
+            log.warning("action %s blocked: %s", action_id, e.message)
 
     async def heartbeat(self, status: str = "IDLE") -> None:
         values = dict(name="Action Service", description="Executes approved simulated actions after validating the "
                       "human approval. Deterministic service, not an LLM agent; sole holder of action:execute.",
                       config_path="", permissions=["action:execute", "approval:read"], denied=[], approvals=[],
                       limits={}, tools=[], model="deterministic service (no LLM)", llm_mode="n/a", status=status,
+                      authority="L3 executes approved actions only",
                       last_heartbeat=datetime.now(UTC))
         async with self.sessions() as s, s.begin():
             await s.execute(insert(AgentRecord).values(id=SERVICE_ID, **values)
@@ -52,7 +57,8 @@ async def run_action_service(settings: Settings, sessions: async_sessionmaker[As
     svc = ActionService(sessions, publisher)
     processor = EventProcessor(SERVICE_ID, svc.handle, sessions, publisher, max_attempts=settings.consumer_max_attempts,
                                backoff_seconds=settings.consumer_backoff_seconds)
-    consumer = KafkaEventConsumer(processor, [topics.ACTION_EVENTS], "marketops-action-service", settings.kafka_bootstrap)
+    consumer = KafkaEventConsumer(processor, [topics.ACTION_EVENTS, topics.COMPLIANCE_EVENTS], "marketops-action-service",
+                                  settings.kafka_bootstrap)
     await consumer.start()
     try:
         while True:

@@ -44,6 +44,8 @@ SERVICES: dict[str, Callable[[], Service]] = {
     "risk-agent": _agent("app.agents.risk_agent.worker", "RiskAgentWorker"),
     "execution-agent": _agent("app.agents.execution_agent.worker", "ExecutionAgentWorker"),
     "incident-coordinator": _agent("app.agents.incident_agent.worker", "IncidentCoordinatorWorker"),
+    "compliance-agent": _agent("app.agents.compliance_agent.worker", "ComplianceAgentWorker"),
+    "rebalancer-agent": _agent("app.agents.rebalancer_agent.worker", "RebalancerAgentWorker"),
     "action-service": _action_service,
 }
 

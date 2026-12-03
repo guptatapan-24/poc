@@ -24,7 +24,7 @@ async def strategies_with_risk(s: AsyncSession) -> list[dict[str, Any]]:
         risk = compute_strategy_risk(float(st.capital), views, float(peaks[st.id]) if st.id in peaks else None,
                                      float(st.max_exposure))
         daily = sum(p.quantity * (price - prev) for p, price, prev in mine) + sum(float(p.realized_pnl) for p, _, _ in mine)
-        out.append({"id": st.id, "name": st.name, "kind": st.kind, "description": st.description, "status": st.status,
+        out.append({"id": st.id, "name": st.name, "kind": st.kind, "description": st.description, "status": st.status, "mode": st.mode,
                     "capital": float(st.capital), "max_exposure": float(st.max_exposure),
                     "max_drawdown_pct": st.max_drawdown_pct, "max_concentration_pct": st.max_concentration_pct,
                     "gross_exposure": risk.gross_exposure, "utilization_pct": risk.utilization_pct,

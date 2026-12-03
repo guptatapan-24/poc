@@ -119,17 +119,17 @@ class AgentRuntime:
         agent, _ = self.owner(run_id)
         return agent.get(run_id)
 
-    async def register(self, *, name: str, description: str) -> None:
+    async def register(self, *, name: str, description: str, authority: str = "L1 advise") -> None:
         caps = await self.agent.capabilities()
         tools = [{"name": t["name"], "requires": t["requires"], "needs_approval": t["needs_approval"], "source": t["source"]}
                  for t in caps["tools"] if t["source"] == "custom"]
         spec = self.spec
-        model = self.model_label + (f" · fallback: offline policy" if self.fallback is not None else "")
+        model = self.model_label + (" · fallback: offline policy" if self.fallback is not None else "")
         values = dict(name=name, description=description, config_path=str(self.config_path.name),
                       permissions=list(spec.permissions), denied=list(spec.deny), approvals=list(spec.approvals),
                       limits={"max_steps": spec.limits.max_steps, "max_seconds": spec.limits.max_seconds,
                               "stall_seconds": spec.limits.stall_seconds},
-                      tools=tools, model=model, llm_mode=self.llm_mode, status="IDLE",
+                      tools=tools, model=model, llm_mode=self.llm_mode, status="IDLE", authority=authority,
                       last_heartbeat=datetime.now(UTC))
         async with self.sessions() as s, s.begin():
             await s.execute(insert(AgentRecord).values(id=self.agent_id, **values)

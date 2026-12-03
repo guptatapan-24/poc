@@ -1,8 +1,9 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
+import { api } from "../services/api";
 import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { dateTime, inr, inrCompact, price, time } from "../components/format";
 import { PageHeader } from "../components/Layout";
-import { AXIS, ChartTooltip, legendText, Empty, ErrorNote, GRID, Mono, Panel, SERIES, SeverityBadge, StatusBadge } from "../components/ui";
+import { AXIS, Button, ChartTooltip, legendText, Empty, ErrorNote, GRID, Mono, Panel, SERIES, SeverityBadge, StatusBadge } from "../components/ui";
 import { useResource } from "../hooks/live";
 import type { RiskAlert, StrategyRisk } from "../types";
 
@@ -53,11 +54,12 @@ export default function Risk() {
       <ErrorNote error={error} />
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-4">
         {strategies.map((s) => (
-          <Panel key={s.id} title={s.name} subtitle={<><Mono>{s.id}</Mono> · {s.kind.replace("_", " ")}</>} actions={<StatusBadge status={s.status} />}>
+          <Panel key={s.id} title={s.name} subtitle={<><Mono>{s.id}</Mono> · {s.kind.replace("_", " ")} · {s.mode}</>} actions={<StatusBadge status={s.status} />}>
             <div className="space-y-3">
               <Meter label="Gross exposure" value={s.gross_exposure} limit={s.max_exposure} format={inrCompact} />
               <Meter label="Drawdown" value={s.drawdown_pct} limit={s.max_drawdown_pct} format={(v) => `${v.toFixed(2)}%`} />
               <Meter label={`Concentration${s.top_symbol ? ` (${s.top_symbol})` : ""}`} value={s.concentration_pct} limit={s.max_concentration_pct} format={(v) => `${v.toFixed(1)}%`} />
+              <StrategyControl s={s} />
               <div className="grid grid-cols-3 gap-2 text-xs pt-1">
                 <div><div className="text-muted">Equity</div><div className="num">{inrCompact(s.equity)}</div></div>
                 <div><div className="text-muted">Unrealised</div><div className={`num ${s.unrealized_pnl >= 0 ? "text-up" : "text-critical"}`}>{inr(s.unrealized_pnl)}</div></div>
@@ -154,5 +156,36 @@ export default function Risk() {
         </Panel>
       </div>
     </>
+  );
+}
+
+/** Activation and limit changes are a PM's request; the Compliance Agent's pre-activation checkpoint must clear them
+ *  (suitability, mode and registration, parameter bands) before the Action Service applies them. */
+function StrategyControl({ s }: { s: StrategyRisk }) {
+  const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState("PAPER");
+  const [limit, setLimit] = useState(String(s.max_exposure / 1e5));
+  const [msg, setMsg] = useState<string | null>(null);
+  async function submit() {
+    try {
+      const r = await api.post<{ action_id: string }>(`/api/strategies/${s.id}/activate`, { mode, max_exposure: Number(limit) * 1e5 });
+      setMsg(`Sent to compliance (${r.action_id}). See the Compliance Center.`);
+    } catch (e) { setMsg((e as Error).message); }
+  }
+  if (!open) {
+    return <Button variant="ghost" onClick={() => setOpen(true)}>{s.status === "ACTIVE" ? "Change limits / mode" : "Request activation"}</Button>;
+  }
+  return (
+    <div className="rounded border border-line p-2 space-y-2 text-xs">
+      <div className="flex items-center gap-2">
+        <label className="text-muted">Mode</label>
+        <select value={mode} onChange={(e) => setMode(e.target.value)} className="bg-raised border border-line rounded px-1.5 py-0.5"><option>PAPER</option><option>LIVE</option></select>
+        <label className="text-muted ml-2">Exposure limit (₹ L)</label>
+        <input value={limit} onChange={(e) => setLimit(e.target.value)} className="w-16 bg-raised border border-line rounded px-1.5 py-0.5 num" />
+        <Button variant="primary" onClick={submit}>{s.status === "ACTIVE" ? "Request change" : "Request activation"}</Button>
+      </div>
+      <p className="text-muted">The Compliance Agent checks suitability, mode and the profile's parameter bands first.</p>
+      {msg && <p className="text-ink">{msg}</p>}
+    </div>
   );
 }

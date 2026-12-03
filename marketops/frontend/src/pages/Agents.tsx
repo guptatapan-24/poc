@@ -57,9 +57,9 @@ export default function Agents() {
 
   return (
     <>
-      <PageHeader title="Agent Monitor" subtitle="Four ADK agents (each from its own agent.toml) and the deterministic Action Service" />
+      <PageHeader title="Agent Monitor" subtitle="Six ADK agents (each from its own agent.toml) and the deterministic Action Service" />
       <ErrorNote error={error} />
-      <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-5 gap-3 mb-4">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 mb-4">
         {(agents ?? []).map((a) => (
           <button key={a.id} onClick={() => { setSelected(a.id); setOpen(null); }}
             className={`text-left bg-surface rounded-lg border p-3 transition-colors ${selected === a.id ? "border-accent" : "border-line hover:border-axis"}`}>
@@ -89,6 +89,7 @@ export default function Agents() {
             {note && <p className="text-xs text-muted mb-3">{note}</p>}
             <dl className="text-sm space-y-3">
               <div><dt className="text-xs text-muted">Model</dt><dd>{agent.model}</dd></div>
+              <div><dt className="text-xs text-muted">Declared authority (framework §6.4: L0 observe · L1 advise · L2 prepare · L3 act within policy)</dt><dd>{agent.authority}</dd></div>
               <div><dt className="text-xs text-muted mb-1">Permissions (TOML, enforced by the ADK on every tool call)</dt>
                 <dd className="flex flex-wrap gap-1">{agent.permissions.map((p) => <span key={p} className="text-xs rounded bg-raised border border-line px-1.5 py-0.5 text-up"><ShieldCheck size={11} className="inline mr-1" />{p}</span>)}</dd></div>
               {agent.denied.length > 0 && <div><dt className="text-xs text-muted mb-1">Denied (deny wins)</dt>

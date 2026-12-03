@@ -122,3 +122,83 @@ action type and parameters equal what was approved. Then it performs one of:
 | EMERGENCY_STOP | every strategy HALTED, every working order CANCELLED |
 
 An EXECUTED action is never executed again; a failed validation leaves the action BLOCKED and audited.
+
+## Compliance Agent: `agents/compliance_agent`
+
+Implements the Compliance Agent of the *Finflock Agentic Framework v1.1*, section 6.5 (figure 9: "three checkpoints,
+one human sign-off"): it gathers the facts, applies the rule, drafts a decision note with a suggested outcome, and
+leaves the decision to the compliance officer. Its only independent action is to hold an intent or block an activation.
+
+| | |
+|---|---|
+| Consumes | `order-events` (OrderSubmitted, fills), `compliance-events` (StrategyActivationRequested), `approval-events` |
+| Publishes | `compliance-events`: ComplianceHold, ComplianceCleared, ComplianceRejected, ComplianceAlert |
+| Permissions | `compliance:read`, `compliance:write`, `orders:read`, `portfolio:read`, `approval:request`; deny `action:execute`, `orders:write` |
+| Approvals | `approvals = ["request_compliance_signoff"]`: the officer's sign-off is a native ADK interrupt |
+| Authority (framework §6.4) | L1 advise; hold is L3 protective |
+| Model tier | `mid` |
+
+Rules (`services/compliance_rules.py`, each with the basis the framework cites):
+
+| Checkpoint | Rule | Severity | Basis |
+|---|---|---|---|
+| Before activation | SUITABILITY: strategy family suits the client's risk profile | soft | Risk Profile (Screen Plan §5.3) |
+| Before activation | LIVE_GATE + ALGO_REGISTRATION: LIVE only with the live gate on and the algo registered | hard | Engine §8.6; SEBI retail algo framework |
+| Before activation | PARAM_*_BAND: exposure, drawdown, concentration within the profile's preset bands | soft | Engine §19.2 |
+| Before release | PRETRADE_RISK_ENABLED: refuse everything when off | hard | Engine §7.12.2 |
+| Before release | KILL_SWITCH_CLEAR | hard | framework §6.4 |
+| Before release | RESTRICTED_LIST, POSITION_LIMIT, ORDER_RATE, ORDER_TYPE (limit, not market) | soft | Engine §15.1 item 9 |
+| After execution | LIMIT_RESPECTED, SLIPPAGE: surveillance findings (FLAGGED, no hold) | flag | Engine §8.8.3, §8.9 |
+
+Outcome: PASSED is released at once; a **hard** failure is REJECTED with no sign-off possible; a **soft** failure is
+HELD (orders keep `compliance_status = HELD`, so the OMS never sends them) and an ADK run drafts the decision note
+(`draft_decision_note`), then asks for sign-off (`propose_signoff` validates, `request_compliance_signoff` interrupts).
+Only a user with the `compliance_officer` role can decide; a risk manager gets 403 (separation of duties). Sign-off
+releases the order or clears the activation; rejection or expiry rejects the order or blocks the activation.
+
+**The gate is in the order path.** With `COMPLIANCE_GATE_ENABLED=true` (default), the simulated OMS only sends NEW
+orders that compliance CLEARED, so a stopped Compliance Agent stops trading (fail closed, as the framework's engine).
+
+**Activation.** A PM requests activation or a limit change (`POST /api/strategies/{id}/activate`); that request is
+recorded as the person's approved decision, and the Action Service executes `ACTIVATE_STRATEGY` only after the
+pre-activation review is PASSED or OVERRIDDEN.
+
+**Record pack.** `GET /api/compliance/record-pack/{incident|order|strategy|review|plan}/{id}` exports the subject,
+its compliance reviews, approvals, actions, the audit trail and the AI-use log (each ADK run: agent, model, tokens,
+tool calls, refusals, output), for the framework's "record pack: evidence, approvals and the AI-use log".
+
+## Portfolio Rebalancer: `agents/rebalancer_agent`
+
+Implements the framework's Rebalancing Agent (section 6.5, figure 10: preview, explain, review, approve, run and
+monitor), extended with holdings viability scoring and suggested picks. It never invents trades: the deterministic
+preview is the "engine"; the agent explains it.
+
+| | |
+|---|---|
+| Consumes | `portfolio-events` (RebalanceReviewRequested, CashFlowRecorded, RebalanceRunUpdated), `market-anomalies` (on a holding), `approval-events`; plus a scheduled review |
+| Publishes | `portfolio-events`: HoldingsViabilityAssessed, RebalancePlanProposed; `action-events`: ActionApproved |
+| Permissions | `portfolio:read`, `market:read`, `rebalance:preview`, `rebalance:write`, `approval:request`; deny `action:execute`, `orders:write` |
+| Approvals | `approvals = ["request_rebalance_approval"]` (the PM, role `risk_manager`) |
+| Authority | L2 prepare. L3 "in-policy PAPER rebalances on its own" is the framework's phase 3, not enabled |
+| Model tier | `mid` |
+
+**The portfolio.** `STRAT-CORE-04`, "Core Equity Model Portfolio" (₹30 L capital, ₹27 L exposure limit), over a
+17-name simulated NSE universe with SIMULATED fundamentals (P/E, ROE, debt/equity, EPS growth, dividend yield).
+It trades only through approved rebalance runs.
+
+**Viability** (`services/viability.py`), 0-100 per name: quality 25% (ROE, debt/equity), valuation 20% (P/E against
+the universe median), growth 20% (EPS growth), momentum 20% (simulated price change over 30 minutes), risk 15%
+(volatility against the median, distance below the day's high). Bands are neutral by design (framework §8, research
+labels): STRONG ≥ 65, NEUTRAL 50-65, WEAK < 50. Notes explain each score ("earnings shrinking", "rich valuation").
+
+**Suggested picks**: the best STRONG names not held and not restricted, at most two names per sector.
+
+**Preview** (`services/rebalance.py`): WEAK or restricted holdings are exited; kept holdings plus picks fill up to
+8 names, weighted by score with a 20% cap, invested up to the exposure limit less a 2% cash buffer. The engine rules
+from the framework then apply, each suppressed trade with its reason: drift below the 1% band, notional below ₹10,
+cost above benefit, the 25% one-sided turnover cap, the 2% cash buffer, and buys of restricted names.
+
+**Run.** Approved: the Action Service creates a run; the OMS submits the sells, releases the buys only when the sells
+reach a 0.95 fill ratio, and ends COMPLETE or BLOCKED (with the stage that failed: e.g. a sell held by compliance).
+Every order passes the Compliance Agent's pre-release checkpoint. An ADK run explains the outcome and proposes the
+next step when blocked.

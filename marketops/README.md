@@ -4,14 +4,21 @@
 
 > Paper trading only. Every price, order, position and P&L figure is **SIMULATED**. Nothing connects to a broker.
 
-A simulated trading desk runs three strategies over eight NSE stocks. Four AI agents watch it, each on its own,
+A simulated trading desk runs four strategies over a 17-name NSE universe. Six AI agents watch it, each on its own,
 connected only through Redpanda topics:
 
 - the **Market Intelligence Agent** spots abnormal price, volume and volatility moves;
 - the **Risk Analysis Agent** computes exposure, P&L, drawdown and concentration and flags limit breaches;
 - the **Execution Monitoring Agent** watches orders for delays, stalled partial fills, rejections and gateway trouble;
 - the **Incident Coordinator** correlates their alerts into incidents, investigates them, and asks a human to approve
-  corrective actions.
+  corrective actions;
+- the **Compliance Agent** applies three checkpoints (before activation, before each order is released, after
+  execution), holds what fails, drafts the decision note and leaves the decision to the compliance officer;
+- the **Portfolio Rebalancer** scores the model portfolio's holdings for viability, suggests stock picks, and explains a
+  rule-checked rebalance preview that the PM approves before anything trades.
+
+The Compliance and Rebalancing agents follow the *Finflock Agentic Framework v1.1* (section 6.5, authority levels in
+6.4); see [docs/agent-design.md](docs/agent-design.md).
 
 A deterministic **Action Service** executes an action only after re-validating the human approval. A React dashboard
 shows all of it live.
@@ -71,6 +78,8 @@ published anyway. Details per agent: [docs/agent-design.md](docs/agent-design.md
 | Risk Analysis | exposure over limit (20% over = CRITICAL), drawdown over limit, concentration | RiskAlert |
 | Execution Monitoring | order pending past threshold, stalled partial fill, rejection bursts, fill discrepancy | OrderExecutionDelayed, ExecutionAlert |
 | Incident Coordinator | correlation of the above; policy: which action is allowed | Incident*, ApprovalRequested, ActionApproved |
+| Compliance | rule checks at activation, order release and execution (restricted list, limits, live gate, ...) | ComplianceHold / Cleared / Rejected / Alert |
+| Portfolio Rebalancer | viability score per name, picks, drift, engine rules (turnover cap, cash buffer, ...) | HoldingsViabilityAssessed, RebalancePlanProposed |
 
 ## How agents communicate
 
@@ -83,7 +92,7 @@ dashboard ──ApprovalDecided──▶ approval-events ───────�
 Incident Coordinator ──ActionApproved──▶ action-events ──▶ Action Service ──ActionExecuted──▶ action-events
 ```
 
-Eleven topics, Pydantic event contracts with `event_id`, `event_type`, `timestamp`, `source`, `correlation_id`,
+Thirteen topics (including `compliance-events` and `portfolio-events`), Pydantic event contracts with `event_id`, `event_type`, `timestamp`, `source`, `correlation_id`,
 `payload`: [docs/event-schema.md](docs/event-schema.md). Diagrams and the full step-by-step journey of a market
 event: [docs/architecture.md](docs/architecture.md).
 
@@ -135,7 +144,7 @@ marketops/
 │   ├── app/consumers/  idempotent processor, retries, DLQ, Kafka consumer
 │   ├── app/services/   analytics, risk, correlation, actions, Action Service
 │   ├── app/simulator/  market model and paper OMS
-│   └── tests/          51 tests: unit, database, ADK governance, end to end, API, Kafka
+│   └── tests/          71 tests: unit, database, ADK governance, end to end, compliance, rebalancing, API, Kafka
 ├── frontend/           React + TypeScript + Vite + Tailwind + Recharts dashboard
 ├── infrastructure/     docker-compose.yml (whole stack)
 ├── docs/               architecture, events, agents, ADK integration, database, setup
@@ -148,7 +157,8 @@ marketops/
 cd backend && uv run pytest
 ```
 
-51 tests: anomaly, volatility, exposure, drawdown and limit calculations; correlation; event contracts; the seeded
+71 tests: compliance rules and the officer's sign-off, viability and rebalance rules, a full rebalance run; anomaly,
+volatility, exposure, drawdown and limit calculations; correlation; event contracts; the seeded
 simulator; idempotency, retries, dead letters and fault injection; approval rules and action validation; every agent
 refused a trading tool by the ADK; the complete crash scenario through all four agents and the rejection path; API
 rules; a Kafka round trip with a consumer restart. See [docs/setup-guide.md](docs/setup-guide.md#tests).

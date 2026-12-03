@@ -18,7 +18,8 @@ from app.database.session import Base
 
 __all__ = ["Base", "User", "AgentRecord", "Instrument", "MarketData", "Portfolio", "Strategy", "Position", "Order",
            "Execution", "EventRecord", "EventProcessing", "DeadLetter", "FaultInjection", "MarketAnomaly", "RiskAlert",
-           "ExecutionAlert", "RiskSnapshot", "Incident", "IncidentAlert", "Approval", "Action", "AgentExecution", "AuditLog"]
+           "ExecutionAlert", "RiskSnapshot", "Incident", "IncidentAlert", "Approval", "Action", "AgentExecution", "AuditLog",
+           "ComplianceSetting", "RestrictedSecurity", "ComplianceReview", "RebalancePlan", "RebalanceRun"]
 
 Money = Numeric(18, 2)
 Price = Numeric(14, 4)
@@ -50,6 +51,7 @@ class AgentRecord(Base):
     tools: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
     model: Mapped[str] = mapped_column(String(128), default="")
     llm_mode: Mapped[str] = mapped_column(String(16), default="offline")
+    authority: Mapped[str] = mapped_column(String(64), default="L1")  # Finflock framework section 6.4 (L0-L3)
     status: Mapped[str] = mapped_column(String(32), default="STOPPED")  # RUNNING, IDLE, PROCESSING, STOPPED, DEGRADED
     last_heartbeat: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_execution_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -68,6 +70,13 @@ class Instrument(Base):
     day_low: Mapped[Decimal] = mapped_column(Price, nullable=False)
     volume: Mapped[int] = mapped_column(BigInteger, default=0)
     scenario: Mapped[str] = mapped_column(String(32), default="normal")
+    # SIMULATED fundamentals for the rebalancer's viability scoring (illustrative values, not real data)
+    pe: Mapped[float | None] = mapped_column(Float)
+    roe: Mapped[float | None] = mapped_column(Float)
+    debt_equity: Mapped[float | None] = mapped_column(Float)
+    eps_growth: Mapped[float | None] = mapped_column(Float)
+    dividend_yield: Mapped[float | None] = mapped_column(Float)
+    position_limit_value: Mapped[Decimal] = mapped_column(Money, default=1_500_000)  # compliance: per strategy
     updated_at: Mapped[datetime] = ts_now()
 
 
@@ -88,6 +97,8 @@ class Portfolio(Base):
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     base_currency: Mapped[str] = mapped_column(String(8), default="INR")
+    risk_profile: Mapped[str] = mapped_column(String(16), default="Moderate")  # Conservative, Moderate, Aggressive
+    goal: Mapped[str] = mapped_column(String(64), default="Long-term growth")
     created_at: Mapped[datetime] = ts_now()
     strategies: Mapped[list[Strategy]] = relationship(back_populates="portfolio")
 
@@ -100,6 +111,7 @@ class Strategy(Base):
     description: Mapped[str] = mapped_column(Text, default="")
     kind: Mapped[str] = mapped_column(String(32), default="rebalance")  # mean_reversion, momentum, rebalance
     status: Mapped[str] = mapped_column(String(16), default="ACTIVE")  # ACTIVE, PAUSED, HALTED
+    mode: Mapped[str] = mapped_column(String(8), default="PAPER")  # PAPER; LIVE is never enabled in this POC
     capital: Mapped[Decimal] = mapped_column(Money, nullable=False)
     max_exposure: Mapped[Decimal] = mapped_column(Money, nullable=False)
     max_drawdown_pct: Mapped[float] = mapped_column(Float, nullable=False)
@@ -132,6 +144,10 @@ class Order(Base):
     limit_price: Mapped[Decimal] = mapped_column(Price, nullable=False)
     avg_fill_price: Mapped[Decimal | None] = mapped_column(Price)
     status: Mapped[str] = mapped_column(String(20), default="NEW")  # NEW, PENDING, PARTIALLY_FILLED, FILLED, REJECTED, CANCELLED
+    order_type: Mapped[str] = mapped_column(String(4), default="LMT")  # LMT, MKT
+    # Compliance pre-release gate: the venue only sees NEW orders that are CLEARED
+    compliance_status: Mapped[str] = mapped_column(String(12), default="PENDING")  # PENDING, CLEARED, HELD, REJECTED
+    rebalance_run_id: Mapped[str | None] = mapped_column(String(32), index=True)
     reject_reason: Mapped[str | None] = mapped_column(String(128))
     submitted_at: Mapped[datetime] = ts_now()
     updated_at: Mapped[datetime] = ts_now()
@@ -323,7 +339,14 @@ class IncidentAlert(Base):
 class Approval(Base):
     __tablename__ = "approvals"
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    incident_id: Mapped[str] = mapped_column(String(32), ForeignKey("incidents.id"), nullable=False, index=True)
+    #: INCIDENT_ACTION (coordinator), REBALANCE (rebalancer), COMPLIANCE_SIGNOFF (compliance),
+    #: STRATEGY_ACTIVATION (a person's own request; created APPROVED)
+    kind: Mapped[str] = mapped_column(String(24), default="INCIDENT_ACTION")
+    incident_id: Mapped[str | None] = mapped_column(String(32), ForeignKey("incidents.id"), index=True)
+    subject_type: Mapped[str | None] = mapped_column(String(24))
+    subject_id: Mapped[str | None] = mapped_column(String(64))
+    required_role: Mapped[str] = mapped_column(String(32), default="risk_manager")
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     action_type: Mapped[str] = mapped_column(String(32), nullable=False)
     action_params: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     target_id: Mapped[str] = mapped_column(String(64), default="")
@@ -349,7 +372,7 @@ class Action(Base):
     __tablename__ = "actions"
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     approval_id: Mapped[str] = mapped_column(String(32), ForeignKey("approvals.id"), unique=True, nullable=False)
-    incident_id: Mapped[str] = mapped_column(String(32), ForeignKey("incidents.id"), nullable=False)
+    incident_id: Mapped[str | None] = mapped_column(String(32), ForeignKey("incidents.id"))
     action_type: Mapped[str] = mapped_column(String(32), nullable=False)
     params: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     status: Mapped[str] = mapped_column(String(24), default="APPROVED")  # APPROVED, EXECUTED, FAILED, BLOCKED
@@ -400,3 +423,87 @@ class AuditLog(Base):
     details: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     __table_args__ = (Index("ix_audit_entity", "entity_type", "entity_id"), Index("ix_audit_correlation", "correlation_id"),
                       Index("ix_audit_ts", "ts"))
+
+
+class ComplianceSetting(Base):
+    """Compliance policy switches (pre-trade risk, live gate, order-rate and order-type policy, profile bands)."""
+    __tablename__ = "compliance_settings"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(64), default="system")
+    updated_at: Mapped[datetime] = ts_now()
+
+
+class RestrictedSecurity(Base):
+    __tablename__ = "restricted_securities"
+    symbol: Mapped[str] = mapped_column(String(32), ForeignKey("instruments.symbol"), primary_key=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    added_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = ts_now()
+
+
+class ComplianceReview(Base):
+    """One compliance checkpoint applied to one subject: the rules, their results, the outcome, the sign-off."""
+    __tablename__ = "compliance_reviews"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    checkpoint: Mapped[str] = mapped_column(String(16), nullable=False)  # PRE_ACTIVATION, PRE_RELEASE, POST_EXECUTION
+    subject_type: Mapped[str] = mapped_column(String(24), nullable=False)  # STRATEGY_ACTIVATION, ORDER, EXECUTION
+    subject_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    strategy_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    symbol: Mapped[str | None] = mapped_column(String(32))
+    #: PASSED, HELD (awaiting sign-off), OVERRIDDEN (officer approved), REJECTED, FLAGGED (post-execution finding)
+    status: Mapped[str] = mapped_column(String(12), nullable=False)
+    rule_results: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    suggested_outcome: Mapped[str | None] = mapped_column(String(32))
+    decision_note: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    analysis_source: Mapped[str | None] = mapped_column(String(64))
+    approval_id: Mapped[str | None] = mapped_column(String(32))
+    officer: Mapped[str | None] = mapped_column(String(64))
+    officer_reason: Mapped[str | None] = mapped_column(Text)
+    correlation_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    adk_run_id: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = ts_now()
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (UniqueConstraint("checkpoint", "subject_type", "subject_id", name="uq_compliance_subject"),
+                      Index("ix_compliance_status", "status"))
+
+
+class RebalancePlan(Base):
+    """A rebalance preview: viability of every name, suggested picks, the trades and the trades suppressed (and why)."""
+    __tablename__ = "rebalance_plans"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    strategy_id: Mapped[str] = mapped_column(String(32), ForeignKey("strategies.id"), nullable=False, index=True)
+    #: NO_ACTION, PROPOSED, APPROVED, REJECTED, EXECUTING, COMPLETE, BLOCKED, SUPERSEDED
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    trigger: Mapped[str] = mapped_column(String(64), nullable=False)
+    viability: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    picks: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    targets: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    trades: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    suppressed: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    explanation: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    analysis_source: Mapped[str | None] = mapped_column(String(64))
+    approval_id: Mapped[str | None] = mapped_column(String(32))
+    correlation_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    adk_run_id: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = ts_now()
+
+
+class RebalanceRun(Base):
+    """An approved plan being executed by the OMS: SELLS, then BUYS once the sells reach the fill-ratio threshold."""
+    __tablename__ = "rebalance_runs"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    plan_id: Mapped[str] = mapped_column(String(32), ForeignKey("rebalance_plans.id"), unique=True, nullable=False)
+    strategy_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    action_id: Mapped[str | None] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(12), nullable=False)  # REQUESTED, SELLING, BUYING, COMPLETE, BLOCKED
+    sell_fill_ratio: Mapped[float | None] = mapped_column(Float)
+    buy_fill_ratio: Mapped[float | None] = mapped_column(Float)
+    ticks_in_phase: Mapped[int] = mapped_column(Integer, default=0)
+    blocked_reason: Mapped[str | None] = mapped_column(Text)
+    report: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    correlation_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    started_at: Mapped[datetime] = ts_now()
+    updated_at: Mapped[datetime] = ts_now()
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

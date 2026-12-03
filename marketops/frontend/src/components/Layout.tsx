@@ -1,4 +1,4 @@
-import { Activity, Bot, CandlestickChart, ClipboardCheck, Gauge, LayoutDashboard, ListTree, ShieldCheck, Siren, Wrench } from "lucide-react";
+import { Activity, Bot, CandlestickChart, ClipboardCheck, FileCheck2, Gauge, LayoutDashboard, ListTree, Scale, ShieldCheck, Siren, Wrench } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { NavLink } from "react-router-dom";
 import { useLive, useResource } from "../hooks/live";
@@ -14,6 +14,8 @@ const NAV = [
   { to: "/events", label: "Event Explorer", Icon: ListTree },
   { to: "/incidents", label: "Incident Center", Icon: Siren },
   { to: "/approvals", label: "Approval Center", Icon: ClipboardCheck },
+  { to: "/compliance", label: "Compliance Center", Icon: FileCheck2 },
+  { to: "/rebalancer", label: "Portfolio Rebalancer", Icon: Scale },
   { to: "/reliability", label: "Reliability Lab", Icon: Wrench },
 ];
 
@@ -65,7 +67,7 @@ export function Layout({ children }: { children: ReactNode }) {
                 <option key={u.username} value={u.username}>{u.display_name}</option>
               ))}
             </select>
-            {role && <span className="text-muted">({role === "risk_manager" ? "can approve" : "read only"})</span>}
+            {role && <span className="text-muted">({role === "risk_manager" ? "approves trades and rebalances" : role === "compliance_officer" ? "signs off compliance holds" : "read only"})</span>}
           </div>
         </header>
         <nav className="md:hidden flex overflow-x-auto border-b border-line bg-surface">
