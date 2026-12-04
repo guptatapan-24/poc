@@ -23,7 +23,7 @@ The Compliance and Rebalancing agents follow the *Finflock Agentic Framework v1.
 A deterministic **Action Service** executes an action only after re-validating the human approval. A React dashboard
 shows all of it live.
 
-![Incident with a pending approval](docs/images/incident.png)
+![Incident with a pending approval](docs/images/guide/17-incident-pending.png)
 
 ## Quickstart
 
@@ -34,6 +34,9 @@ docker compose -f infrastructure/docker-compose.yml up -d --build
 Open **http://localhost:5173**, wait ~30 seconds, then: Market Monitor → Sudden crash (RELIANCE) → Approval Center →
 Approve. Details, development setup (Ubuntu and Windows) and the full walkthrough: [docs/setup-guide.md](docs/setup-guide.md).
 Presenting it? [docs/demo-guide.md](docs/demo-guide.md) is a timed script: what to say, what to show, likely questions.
+
+**New to MarketOps?** Read [docs/MarketOps-Guide.pdf](docs/MarketOps-Guide.pdf): a 97-page beginner's guide covering every
+component, agent, screen and journey, with analogies, worked examples, diagrams and screenshots.
 
 **LLM:** put `GROQ_API_KEY=...` in `marketops/.env` (copy `.env.example`) and the agents use Groq: the Incident
 Coordinator on `llama-3.3-70b-versatile`, the other agents on `llama-3.1-8b-instant`. Anthropic and OpenAI keys work
