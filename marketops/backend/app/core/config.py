@@ -73,7 +73,7 @@ class Settings(BaseSettings):
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 #: Groq models per ADK tier. The coordinator ("high") gets the larger model; the frequent market, risk and execution
 #: runs ("mid", "low") the fast one, which also has a much larger daily token allowance on Groq's free tier.
-GROQ_DEFAULT_TIERS = {"HIGH": "llama-3.3-70b-versatile", "MID": "llama-3.1-8b-instant", "LOW": "llama-3.1-8b-instant"}
+GROQ_DEFAULT_TIERS = {"HIGH": "openai/gpt-oss-120b", "MID": "openai/gpt-oss-20b", "LOW": "openai/gpt-oss-20b"}
 
 
 def load_environment() -> None:

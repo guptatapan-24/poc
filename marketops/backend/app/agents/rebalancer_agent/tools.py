@@ -29,6 +29,13 @@ class RunReport(BaseModel):
     next_step: str = Field(default="", max_length=1000)
 
 
+def keep_llm_text(deps: ToolDeps, stored_source: str | None) -> bool:
+    """A live run that wrote its text and then failed (e.g. rate limited on a later step) is re-run on the offline
+    fallback; the fallback must not overwrite what the LLM already wrote."""
+    return deps.analysis_source.startswith("offline-policy (llm fallback)") and bool(stored_source) \
+        and str(stored_source).startswith("llm:")
+
+
 def build_tools(deps: ToolDeps) -> list:
     @requires("portfolio:read")
     async def get_portfolio_viability(plan_id: str) -> str:
@@ -41,7 +48,8 @@ def build_tools(deps: ToolDeps) -> list:
         return dumps({"plan_id": plan.id, "strategy_id": plan.strategy_id,
                       "holdings": [v for v in plan.viability if v["symbol"] in held],
                       "exits": plan.metrics.get("exits", []), "picks": plan.picks,
-                      "best_not_held": [v for v in plan.viability if v["symbol"] not in held][:6], "simulated": True})
+                      "best_not_held": [{k: v[k] for k in ("symbol", "sector", "score", "band", "notes")}
+                                        for v in plan.viability if v["symbol"] not in held][:5], "simulated": True})
 
     @requires("rebalance:preview")
     async def get_rebalance_preview(plan_id: str) -> str:
@@ -78,6 +86,8 @@ def build_tools(deps: ToolDeps) -> list:
             plan = await s.get(RebalancePlan, plan_id, with_for_update=True)
             if plan is None:
                 return dumps({"error": f"unknown plan {plan_id}"})
+            if keep_llm_text(deps, plan.analysis_source if plan.explanation else None):
+                return dumps({"status": "kept", "detail": "an LLM explanation is already stored"})
             plan.explanation = {**e.model_dump(), "written_at": datetime.now(UTC).isoformat()}
             plan.analysis_source = deps.analysis_source
             audit(s, actor="rebalancer_agent", actor_type="agent", action="REBALANCE_EXPLAINED", entity_type="rebalance_plan",
@@ -164,6 +174,8 @@ def build_tools(deps: ToolDeps) -> list:
             run = await s.get(RebalanceRun, run_id, with_for_update=True)
             if run is None:
                 return dumps({"error": f"unknown run {run_id}"})
+            if keep_llm_text(deps, (run.report or {}).get("analysis_source")):
+                return dumps({"status": "kept", "detail": "an LLM report is already stored"})
             run.report = {**r.model_dump(), "analysis_source": deps.analysis_source,
                           "written_at": datetime.now(UTC).isoformat()}
         return dumps({"status": "stored", "run_id": run_id})

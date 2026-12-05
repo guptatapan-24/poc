@@ -11,6 +11,7 @@ per run with a telemetry summary, the agent's registry row and heartbeat.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from contextvars import ContextVar
 from collections.abc import Callable, Iterable
@@ -20,7 +21,8 @@ from pathlib import Path
 from typing import Any
 
 from adk import Agent, RunRecord
-from adk.models import resolve_id
+from adk.models import resolve_id, resolve_model
+from adk.spec import AgentSpec
 from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -67,6 +69,19 @@ def summarize(events: list[dict[str, Any]]) -> dict[str, Any]:
             "tool_names": [e["data"].get("tool") for e in events if e["type"] == "tool.call" and e["data"].get("status") == "ok"]}
 
 
+def agent_model_override(agent_id: str, config_path: Path) -> str | None:
+    """`AGENT_MODEL_<AGENT_ID>` pins one agent to a model, e.g. AGENT_MODEL_REBALANCER_AGENT=llama-3.3-70b-versatile.
+    Useful on Groq, whose rate limits are per model: spreading busy agents over models avoids 429s. A name without a
+    provider prefix gets the provider of the agent's tier model."""
+    value = os.environ.get(f"AGENT_MODEL_{agent_id.upper()}", "").strip()
+    if not value:
+        return None
+    if ":" in value:
+        return value
+    provider = resolve_id(AgentSpec.from_toml(config_path).model).partition(":")[0] or "openai"
+    return f"{provider}:{value}"
+
+
 class AgentRuntime:
     """One ADK agent (from its TOML) as MarketOps runs it.
 
@@ -92,11 +107,19 @@ class AgentRuntime:
             self.fallback: Agent | None = None
             self.model_label = self.offline_label
         else:
-            self.agent = Agent.from_file(config_path, tools=tools, state_dir=root / f"{agent_id}{state_suffix}")
+            override = agent_model_override(agent_id, config_path)
+            pinned: dict[str, Any] = {}
+            if override:
+                try:
+                    pinned["model"] = resolve_model(override)
+                except Exception:  # noqa: BLE001 - a bad override must not take the agent down
+                    log.exception("AGENT_MODEL_%s=%s cannot be used; keeping the tier model", agent_id.upper(), override)
+                    override = None
+            self.agent = Agent.from_file(config_path, tools=tools, state_dir=root / f"{agent_id}{state_suffix}", **pinned)
             self.fallback = Agent.from_file(config_path, tools=tools, model=offline,
                                             state_dir=root / f"{agent_id}{state_suffix}-fallback")
             try:
-                self.model_label = resolve_id(self.agent.spec.model)
+                self.model_label = override or resolve_id(self.agent.spec.model)
             except Exception as e:  # noqa: BLE001 - reported in the registry; runs then use the fallback
                 self.model_label = f"unresolved ({e})"
 

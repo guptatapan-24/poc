@@ -39,7 +39,8 @@ Presenting it? [docs/demo-guide.md](docs/demo-guide.md) is a timed script: what 
 component, agent, screen and journey, with analogies, worked examples, diagrams and screenshots.
 
 **LLM:** put `GROQ_API_KEY=...` in `marketops/.env` (copy `.env.example`) and the agents use Groq: the Incident
-Coordinator on `llama-3.3-70b-versatile`, the other agents on `llama-3.1-8b-instant`. Anthropic and OpenAI keys work
+Coordinator on `openai/gpt-oss-120b`, the other agents on `openai/gpt-oss-20b` (override per tier with `GROQ_MODEL_*`, or
+per agent with `AGENT_MODEL_<agent_id>`; see `.env.example`). Anthropic and OpenAI keys work
 too. Without any key the agents run in offline mode (below).
 
 ## Why the ADK

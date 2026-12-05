@@ -31,6 +31,8 @@ approvals = ["request_compliance_signoff"]
 [limits]
 max_steps = 14
 max_seconds = 150
+# Groq-style rate limits (429) reset per minute: wait 4, 8, 16, 32 s between model retries
+retry_backoff_seconds = 4
 
 [surface]
 offered = ["get_compliance_review", "get_subject_context", "draft_decision_note", "propose_signoff",

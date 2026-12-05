@@ -29,7 +29,9 @@ approvals = ["request_action_approval"]
 
 [limits]
 max_steps = 20
-max_seconds = 180
+max_seconds = 240
+# Groq-style rate limits (429) reset per minute: wait 4, 8, 16, 32 s between model retries
+retry_backoff_seconds = 4
 
 [surface]
 offered = ["get_incident_details", "get_strategy_state", "submit_incident_report", "propose_action",

@@ -203,3 +203,32 @@ def test_position_accounting():
     assert p.quantity == 200 and p.avg_price == Decimal("11.0000")
     p = apply_fill(p, "SELL", 50, Decimal("15"))
     assert p.quantity == 150 and p.realized_pnl == Decimal("200.00") and p.avg_price == Decimal("11.0000")
+
+
+# ---- LLM configuration helpers --------------------------------------------------------------------------------------
+def test_agent_model_override_adds_the_tier_provider(monkeypatch):
+    from pathlib import Path
+
+    from app.adk.runtime import agent_model_override
+
+    toml = Path(__file__).parents[1] / "app" / "agents" / "rebalancer_agent" / "agent.toml"
+    monkeypatch.setenv("ADK_MODEL_MID", "openai:openai/gpt-oss-20b")
+    monkeypatch.delenv("AGENT_MODEL_REBALANCER_AGENT", raising=False)
+    assert agent_model_override("rebalancer_agent", toml) is None
+    monkeypatch.setenv("AGENT_MODEL_REBALANCER_AGENT", "llama-3.3-70b-versatile")
+    assert agent_model_override("rebalancer_agent", toml) == "openai:llama-3.3-70b-versatile"
+    monkeypatch.setenv("AGENT_MODEL_REBALANCER_AGENT", "anthropic:some-model")
+    assert agent_model_override("rebalancer_agent", toml) == "anthropic:some-model"
+
+
+def test_fallback_keeps_text_the_llm_already_wrote():
+    from types import SimpleNamespace
+
+    from app.agents.rebalancer_agent.tools import keep_llm_text
+
+    fallback = SimpleNamespace(analysis_source="offline-policy (llm fallback)")
+    live = SimpleNamespace(analysis_source="llm:openai/gpt-oss-20b")
+    assert keep_llm_text(fallback, "llm:openai/gpt-oss-20b") is True
+    assert keep_llm_text(fallback, None) is False
+    assert keep_llm_text(fallback, "offline-policy") is False
+    assert keep_llm_text(live, "llm:openai/gpt-oss-20b") is False

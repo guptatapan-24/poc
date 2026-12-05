@@ -22,6 +22,8 @@ deny = ["action:execute", "orders:write"]
 [limits]
 max_steps = 10
 max_seconds = 90
+# Groq-style rate limits (429) reset per minute: wait 4, 8, 16, 32 s between model retries
+retry_backoff_seconds = 4
 
 [surface]
 offered = ["get_order_details", "get_execution_stats", "publish_execution_alert", "pause_strategy", "cancel_order"]

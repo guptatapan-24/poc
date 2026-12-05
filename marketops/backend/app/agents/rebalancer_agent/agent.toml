@@ -33,7 +33,9 @@ approvals = ["request_rebalance_approval"]
 
 [limits]
 max_steps = 16
-max_seconds = 180
+max_seconds = 300
+# Groq-style rate limits (429) reset per minute: wait 4, 8, 16, 32 s between model retries
+retry_backoff_seconds = 4
 
 [surface]
 offered = ["get_portfolio_viability", "get_rebalance_preview", "get_candidate_details", "submit_rebalance_explanation",

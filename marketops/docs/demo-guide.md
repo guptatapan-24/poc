@@ -112,7 +112,7 @@ delivers events; the application handles idempotency, retries and approval rules
 
 ```toml
 name = "incident_coordinator"
-model = "high"                       # tier: with Groq this is llama-3.3-70b-versatile
+model = "high"                       # tier: with Groq this is openai/gpt-oss-120b
 prompt = """..."""                   # role and protocol; no numbers, the facts come from code
 permissions = ["incident:read", "incident:write", "portfolio:read", "market:read", "risk:read",
                "orders:read", "execution:read", "approval:request"]
@@ -138,14 +138,14 @@ offered = [...]                      # the only tools the model sees
 
 | Agent | Model tier (Groq) | Can do | Explicitly denied |
 |---|---|---|---|
-| Market Intelligence | mid (llama-3.1-8b-instant) | market:read, market:write | action:execute, orders:write |
-| Risk Analysis | mid (llama-3.1-8b-instant) | portfolio:read, market:read, risk:read, risk:write | action:execute, orders:write |
-| Execution Monitoring | low (llama-3.1-8b-instant) | orders:read, execution:read, execution:write | action:execute, orders:write |
-| Incident Coordinator | high (llama-3.3-70b-versatile) | reads + incident:write + approval:request | action:execute, orders:write |
+| Market Intelligence | mid (openai/gpt-oss-20b) | market:read, market:write | action:execute, orders:write |
+| Risk Analysis | mid (openai/gpt-oss-20b) | portfolio:read, market:read, risk:read, risk:write | action:execute, orders:write |
+| Execution Monitoring | low (openai/gpt-oss-20b) | orders:read, execution:read, execution:write | action:execute, orders:write |
+| Incident Coordinator | high (openai/gpt-oss-120b) | reads + incident:write + approval:request | action:execute, orders:write |
 | Action Service | no LLM | action:execute (after approval validation) | - |
 
 **Show:** dashboard → **Agent Monitor** → click **Incident Coordinator**.
-Point at: the model ("openai:llama-3.3-70b-versatile · fallback: offline policy"; Groq is reached through the ADK's
+Point at: the model ("openai:openai/gpt-oss-120b · fallback: offline policy"; Groq is reached through the ADK's
 OpenAI-compatible provider), the green permission chips, the red
 deny chips, "Human approval required for request_action_approval", and the **Tools** table where `pause_strategy`
 and `cancel_order` show **blocked**. "The UI reads this straight from the TOML: nothing is hand-maintained."
@@ -173,7 +173,7 @@ This is the scenario from the brief: a 5% crash in RELIANCE, all the way to a pa
 
 **Step 4: the market agent.** Scroll to **Market anomalies** (about 5-15 seconds).
 - Point at: "Unusual downward price movement of -4.x% within 10 minutes", severity HIGH, the interpretation text and
-  "Likely drivers", and **analysis: llm:llama-3.1-8b-instant**.
+  "Likely drivers", and **analysis: llm:openai/gpt-oss-20b**.
 - Say: "The −4% was computed by code; the LLM wrote the interpretation. If the LLM had failed, the label would say
   offline fallback, and the anomaly would still be published."
 
